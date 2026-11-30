@@ -1,0 +1,283 @@
+\chapter{Диски, снимки и миграция}
+\label{ch:virt-snapshots}
+
+\section{Диски в libvirt}
+
+В libvirt диск домена описывается блоком \cmd{<disk>}. Важны
+три вещи: где лежат данные, в каком формате и по какой шине
+подключён диск.
+
+\begin{description}[style=nextline]
+  \item[Источник] Файл, блочное устройство, том LVM, RBD-образ
+        Ceph или сетевой ресурс.
+  \item[Формат] \cmd{qcow2}, \cmd{raw} и другие.
+  \item[Шина] \cmd{virtio}, \cmd{scsi}, \cmd{sata}, \cmd{ide}.
+        Для Linux и FreeBSD выбирайте virtio.
+\end{description}
+
+Посмотреть диски домена:
+
+\begin{shell}[language=bash]
+$ virsh domblklist demo
+ Target   Source
+------------------------------------------------
+ vda      /var/lib/libvirt/images/demo.qcow2
+ hda      -
+\end{shell}
+
+Добавить диск можно через \cmd{virsh edit} или командой
+\cmd{virsh attach-disk}:
+
+\begin{shell}[language=bash]
+$ qemu-img create -f qcow2 /var/lib/libvirt/images/data.qcow2 10G
+$ virsh attach-disk demo \
+    /var/lib/libvirt/images/data.qcow2 vdb \
+    --driver qemu --subdriver qcow2 --targetbus virtio --persistent
+\end{shell}
+
+Флаг \cmd{--persistent} сохраняет изменение в XML, а не только
+в работающей машине.
+
+\section{Снимки}
+
+Снимок фиксирует состояние диска и, при необходимости, памяти.
+В libvirt есть два вида снимков.
+
+\textbf{Внутренний} снимок хранится внутри qcow2. Он быстрый,
+но работает только с qcow2 и не подходит для raw.
+
+\textbf{Внешний} снимок создаёт новый файл, а исходный становится
+его backing-файлом. Гибче, но требует управления цепочкой.
+
+Создадим внутренний снимок:
+
+\begin{shell}[language=bash]
+$ virsh snapshot-create-as demo snap-before-upgrade \
+    "перед обновлением"
+$ virsh snapshot-list demo
+$ virsh snapshot-info demo snap-before-upgrade
+\end{shell}
+
+Откат:
+
+\begin{shell}[language=bash]
+$ virsh shutdown demo
+$ virsh snapshot-revert demo snap-before-upgrade
+$ virsh start demo
+\end{shell}
+
+\begin{warnbox}
+Откат снимка уничтожает изменения, сделанные после него.
+Это не \enquote{посмотреть, что было}, а \enquote{вернуться
+назад}. Если изменения нужны, сначала скопируйте их.
+\end{warnbox}
+
+\section{Снимки и целостность}
+
+Снимок работающей машины без подготовки может оказаться
+несогласованным: файловая система гостя в момент снятия может
+содержать незавершённые операции. Для баз данных и активных
+файловых систем это риск.
+
+Способы повысить согласованность:
+
+\begin{itemize}
+  \item остановить службу или машину перед снимком;
+  \item заморозить файловую систему через гостевой агент
+        (\cmd{fsfreeze});
+  \item использовать снимки хранилища (ZFS, LVM, Ceph), которые
+        атомарны на уровне тома;
+  \item делать резервную копию средствами приложения
+        (pg\_dump, mysqldump).
+\end{itemize}
+
+Для учебного стенда достаточно останавливать машину. Для
+production выбирайте стратегию под конкретную нагрузку.
+
+\section{Внешние снимки и blockcommit}
+
+Внешний снимок диска:
+
+\begin{shell}[language=bash]
+$ virsh snapshot-create-as demo ext1 \
+    --disk-only --atomic --no-metadata
+\end{shell}
+
+После этого у домена новый активный файл, а старый~--- его база.
+Цепочка может расти. Чтобы слить изменения обратно в базовый
+файл, используют \cmd{blockcommit}:
+
+\begin{shell}[language=bash]
+$ virsh blockcommit demo vda --active --pivot --verbose
+\end{shell}
+
+\begin{notebox}
+Цепочки backing-файлов усложняют резервное копирование
+и восстановление. Если вы не уверены, что делаете, используйте
+внутренние снимки или снимки хранилища.
+\end{notebox}
+
+\section{Клонирование}
+
+Клонировать домен целиком можно командой \cmd{virt-clone}:
+
+\begin{shell}[language=bash]
+$ virt-clone --original demo --name demo-copy --auto-clone
+\end{shell}
+
+Она создаст новые диски и новый MAC-адрес. Не клонируйте
+машину простым копированием файла диска: два домена с одинаковым
+MAC и одинаковым hostname создадут конфликты в сети.
+
+Для копирования отдельного тома:
+
+\begin{shell}[language=bash]
+$ virsh vol-clone --pool default demo.qcow2 demo-copy.qcow2
+\end{shell}
+
+\section{Резервное копирование}
+
+Снимок~--- не бэкап. Он находится на том же носителе и исчезнет
+вместе с пулом. Настоящая резервная копия должна лежать отдельно.
+
+Простейшая надёжная схема:
+
+\begin{enumerate}
+  \item Остановить домен или службу.
+  \item Сделать снимок тома хранилища.
+  \item Скопировать данные на другой носитель.
+  \item Запустить домен.
+\end{enumerate}
+
+Для живого бэкапа используют \cmd{blockcopy}:
+
+\begin{shell}[language=bash]
+$ virsh blockcopy demo vda /backup/demo-copy.qcow2 \
+    --format qcow2 --transient --wait --verbose
+\end{shell}
+
+Или снимок хранилища плюс \cmd{qemu-img convert}:
+
+\begin{shell}[language=bash]
+$ virsh snapshot-create-as demo bkp --disk-only --atomic
+$ qemu-img convert -O qcow2 /path/to/active.qcow2 /backup/demo.qcow2
+$ virsh blockcommit demo vda --active --pivot
+\end{shell}
+
+\begin{tipbox}
+Проверяйте бэкапы. Копия, которую ни разу не восстанавливали,
+не считается резервной копией. Раз в месяц поднимайте машину
+из копии на отдельном стенде.
+\end{tipbox}
+
+\section{Миграция}
+
+Миграция~--- перенос работающей или выключенной машины на другой
+хост. Она нужна для обслуживания серверов, балансировки нагрузки
+и замены оборудования.
+
+\textbf{Выключенная миграция} проще: достаточно перенести диски
+и XML.
+
+\begin{shell}[language=bash]
+$ virsh dumpxml demo > demo.xml
+$ scp demo.xml host2:/tmp/
+$ scp /var/lib/libvirt/images/demo.qcow2 host2:/var/lib/libvirt/images/
+$ ssh host2 virsh define /tmp/demo.xml
+\end{shell}
+
+\textbf{Живая миграция} переносит память и состояние процессора
+без заметного простоя. Требования:
+
+\begin{itemize}
+  \item общая сеть между хостами;
+  \item доступ к дискам с обеих сторон (NFS, Ceph, iSCSI) или
+        копирование дисков;
+  \item совместимые версии libvirt и QEMU;
+  \item совместимые модели процессора;
+  \item настроенный SSH-доступ для \cmd{qemu+ssh}.
+\end{itemize}
+
+Команда:
+
+\begin{shell}[language=bash]
+$ virsh migrate --live demo qemu+ssh://host2/system
+\end{shell}
+
+Полезные флаги:
+
+\begin{itemize}
+  \item \cmd{--persistent}~--- оставить домен определённым
+        на новом хосте;
+  \item \cmd{--undefinesource}~--- удалить определение
+        на исходном хосте;
+  \item \cmd{--copy-storage-all}~--- скопировать диски, если
+        общего хранилища нет;
+  \item \cmd{--verbose}~--- показывать ход миграции.
+\end{itemize}
+
+\begin{warnbox}
+Живая миграция без общего хранилища и с \cmd{--copy-storage-all}
+может занять много времени и создать высокую нагрузку на сеть.
+Для больших дисков используйте общее хранилище.
+\end{warnbox}
+
+\section{Модель процессора и совместимость}
+
+Если гость использует \cmd{host-passthrough}, он видит точную
+модель процессора первого хоста. На втором хосте с другим
+процессором миграция может не запуститься.
+
+Варианты:
+
+\begin{itemize}
+  \item \cmd{host-model}~--- libvirt подбирает ближайшую
+        совместимую модель;
+  \item \cmd{custom} с явным набором флагов~--- максимальная
+        совместимость ценой части возможностей;
+  \item \cmd{host-passthrough}~--- максимум производительности,
+        минимум переносимости.
+\end{itemize}
+
+Для учебного стенда удобен \cmd{host-passthrough}. Для кластера
+с миграцией~--- \cmd{host-model} или явная модель.
+
+\begin{labbox}{Снимки и клон}
+\begin{enumerate}
+  \item Создайте файл внутри гостя и запомните его содержимое.
+  \item Снимите снимок \cmd{snap1} и измените файл.
+  \item Выполните \cmd{snapshot-revert} и убедитесь, что файл
+        вернулся к прежнему состоянию.
+  \item Клонируйте домен командой \cmd{virt-clone}.
+  \item Запустите клон и проверьте, что у него другой MAC-адрес:
+        \cmd{virsh domiflist demo-copy}.
+  \item Остановите оба домена и сравните размеры дисков.
+  \item Если есть второй хост, попробуйте выключенную миграцию:
+        перенесите XML и диск, определите домен и запустите.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Диск домена описывается источником, форматом и шиной;
+        virtio~--- лучший выбор для Linux и FreeBSD.
+  \item Внутренние снимки просты, внешние гибче, но требуют
+        управления цепочкой.
+  \item Снимок не заменяет резервную копию.
+  \item Клонирование через \cmd{virt-clone} создаёт новые диски
+        и MAC-адреса.
+  \item Живая миграция требует общей сети, хранилища
+        и совместимых процессоров.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Чем внутренний снимок libvirt отличается от внешнего?
+  \item Почему снимок работающей базы данных может быть
+        несогласованным?
+  \item Зачем нужен \cmd{blockcommit}?
+  \item Почему нельзя клонировать машину простым копированием
+        диска?
+  \item Какие условия нужны для живой миграции?
+\end{selfcheck}

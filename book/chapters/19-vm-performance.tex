@@ -1,0 +1,264 @@
+\chapter{Производительность виртуальных машин}
+
+\section{Где теряется скорость}
+
+Виртуальная машина почти всегда медленнее физической, но не
+обязательно намного. Разница определяется тремя вещами:
+
+\begin{enumerate}
+  \item выбором устройств (virtio или эмуляция);
+  \item настройками процессора и памяти;
+  \item профилем нагрузки~--- сеть, диск, вычисления.
+\end{enumerate}
+
+Типичная ошибка~--- искать \enquote{волшебный флаг}, не измерив,
+где именно теряется производительность. Сначала профилируют,
+потом меняют.
+
+\begin{defbox}[title={Определение: virtio}]
+\textbf{virtio}~--- стандарт паравиртуальных устройств, при котором
+гость и гипервизор обмениваются данными через общие кольцевые
+буферы, а не через эмуляцию реального оборудования. Драйвер
+гостя знает о виртуализации и работает значительно быстрее
+эмулируемых устройств.
+\end{defbox}
+
+\section{Диск}
+
+\subsection{Выбор шины и кэша}
+
+Для Linux и FreeBSD берите \cmd{virtio-blk} или \cmd{virtio-scsi}.
+Эмуляция IDE и SATA нужна только для старых гостей.
+
+\begin{xmlcode}[language=xml]
+<disk type='file' device='disk'>
+  <driver name='qemu' type='qcow2' cache='none' io='native'/>
+  <source file='/var/lib/libvirt/images/app.qcow2'/>
+  <target dev='vda' bus='virtio'/>
+</disk>
+\end{xmlcode}
+
+\begin{description}[style=nextline]
+  \item[\texttt{cache=none}] Прямой ввод-вывод, кэш не мешает
+        сохранности данных; хороший выбор для баз данных.
+  \item[\texttt{cache=writeback}] Быстрее, но при сбое хоста
+        возможна потеря последних записей.
+  \item[\texttt{io=native}] Использовать нативный
+        асинхронный ввод-вывод Linux.
+  \item[\texttt{discard=unmap}] Передавать гостю команды
+        TRIM; полезно для разреженных и SSD-хранилищ.
+\end{description}
+
+Сравнить варианты можно так:
+
+\begin{shell}[language=bash]
+\# внутри гостя
+# fio --name=randwrite --rw=randwrite --bs=4k --size=512M \
+    --iodepth=32 --direct=1 --runtime=30 --time_based
+# fio --name=seqread --rw=read --bs=1M --size=1G --direct=1
+\end{shell}
+
+\subsection{Формат образа}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X X@{}}
+\toprule
+\textbf{Формат} & \textbf{Плюсы} & \textbf{Минусы} \\
+\midrule
+\cmd{raw} & максимальная скорость, простой & нет снимков
+и сжатия, занимает весь объём \\
+\cmd{qcow2} & снимки, сжатие, разреженность & немного
+медленнее на случайной записи \\
+\cmd{raw} на LVM & быстрый и снимки средствами LVM &
+фиксированный размер \\
+Ceph RBD & миграция и отказоустойчивость & нужна сеть
+и кластер \\
+\bottomrule
+\end{tabularx}
+\caption{Форматы и типы хранилищ для дисков гостя}
+\label{tab:disk-formats}
+\end{table}
+
+\section{Процессор}
+
+\begin{itemize}
+  \item \cmd{-cpu host} или \cmd{host-passthrough} даёт гостю
+        все инструкции хоста, включая AES-NI и AVX. Это
+        заметно ускоряет шифрование и вычисления.
+  \item \cmd{host-model} или явная модель нужны, если
+        планируется живая миграция между разными процессорами.
+  \item Не задавайте гостю больше vCPU, чем физических ядер:
+        планировщик начнёт переключать контексты и
+        производительность упадёт.
+\end{itemize}
+
+\begin{shell}[language=bash]
+$ virsh vcpuinfo demo
+$ virsh emulatorpin demo
+$ virsh vcpupin demo 0 0
+$ virsh vcpupin demo 1 1
+\end{shell}
+
+Привязка vCPU к физическим ядрам помогает на нагруженных
+системах, но требует понимания топологии NUMA.
+
+\section{Память}
+
+\begin{shell}[language=bash]
+$ virsh dommemstat demo
+$ virsh memtune demo
+$ virsh setmem demo 3G --live
+$ virsh setmaxmem demo 4G --config
+\end{shell}
+
+Что влияет на производительность памяти:
+
+\begin{itemize}
+  \item \textbf{Огромные страницы.} \cmd{hugepages} уменьшают
+        накладные расходы на таблицы страниц.
+  \item \textbf{NUMA.} Гость должен получать память с того же
+        узла, где работают его vCPU.
+  \item \textbf{Balloon.} Устройство virtio-balloon позволяет
+        возвращать неиспользуемую память хосту, но иногда
+        вызывает просадки.
+  \item \textbf{KSM.} Дедупликация страниц экономит память,
+        но тратит процессор.
+\end{itemize}
+
+\begin{tipbox}
+Если гостю нужна стабильная задержка (базы данных, игровые
+серверы), отключите balloon и задайте \cmd{memoryBacking}
+с \cmd{locked} и hugepages. Если важнее плотность~---
+наоборот, включите balloon и KSM.
+\end{tipbox}
+
+\section{Сеть}
+
+Быстрый вариант~--- \cmd{virtio-net} с многоочередностью
+и vhost-net:
+
+\begin{xmlcode}[language=xml]
+<interface type='network'>
+  <source network='default'/>
+  <model type='virtio'/>
+  <driver name='vhost' queues='4'/>
+</interface>
+\end{xmlcode}
+
+\begin{itemize}
+  \item \cmd{queues} задаёт число очередей; полезно при
+        нескольких vCPU и высокой нагрузке.
+  \item \cmd{vhost} выносит обработку в поток ядра, снижая
+        нагрузку на QEMU.
+  \item Мост на хосте должен быть настроен без лишних
+        проверок STP, если топология стабильна.
+\end{itemize}
+
+Замеры:
+
+\begin{shell}[language=bash]
+$ iperf3 -s                       # на хосте
+$ iperf3 -c 192.168.122.10 -P 4   # в госте
+\end{shell}
+
+\section{Графика и консоль}
+
+Для серверных гостей видеокарта не нужна. Отключите её и
+используйте последовательную консоль:
+
+\begin{xmlcode}[language=xml]
+<devices>
+  <graphics type='vnc' port='-1' listen='127.0.0.1'/>
+  <video>
+    <model type='none'/>
+  </video>
+  <serial type='pty'>
+    <target port='0'/>
+  </serial>
+  <console type='pty'>
+    <target type='serial' port='0'/>
+  </console>
+</devices>
+\end{xmlcode}
+
+Эмуляция видеокарты тратит память и процессор. VNC оставьте
+только для установки; после неё достаточно \cmd{virsh console}.
+
+\section{Профилирование}
+
+\begin{enumerate}
+  \item \textbf{На хосте:} \cmd{top}, \cmd{vmstat}, \cmd{iostat},
+        \cmd{mpstat}, \cmd{pidstat -p <pid qemu>}.
+  \item \textbf{В госте:} те же инструменты плюс профилировщик
+        приложения.
+  \item \textbf{Сравнение:} если гость загружен на 100\%,
+        а хост простаивает~--- проблема в гостевом
+        приложении, не в виртуализации.
+\end{enumerate}
+
+\begin{shell}[language=bash]
+$ pidstat -p "$(pgrep -f 'qemu-system.*demo')" 1 5
+$ virsh domstats demo --cpu-total --balloon --block
+\end{shell}
+
+\begin{notebox}
+Высокий \cmd{steal time} внутри гостя означает, что vCPU
+не получают физическое время: хост перегружен. Лечится
+не настройками гостя, а распределением ресурсов хоста.
+\end{notebox}
+
+\section{Типичные ошибки}
+
+\begin{itemize}
+  \item эмуляция IDE и e1000 \enquote{для совместимости}
+        на постоянной машине;
+  \item \cmd{cache=writeback} для базы данных без понимания
+        рисков;
+  \item больше vCPU, чем физических ядер;
+  \item \cmd{host-passthrough} на кластере с живой миграцией;
+  \item отсутствие лимитов на хосте: один гость забирает
+        всё;
+  \item измерение \enquote{на глаз} без одинаковых условий.
+\end{itemize}
+
+\begin{labbox}{Сравнение настроек диска}
+\begin{enumerate}
+  \item Создайте домен с \cmd{virtio-blk} и \cmd{cache=none}.
+  \item Запустите \cmd{fio} на 30 секунд и запишите IOPS.
+  \item Измените кэш на \cmd{writeback}, перезапустите
+        домен и повторите замер.
+  \item Создайте второй диск в формате \cmd{raw} и сравните
+        случайную запись.
+  \item Измерьте сеть через \cmd{iperf3} с одной и четырьмя
+        очередями.
+  \item Объясните расхождения и запишите вывод в журнал
+        стенда.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Основной выигрыш дают virtio-устройства и модель
+        процессора \cmd{host}.
+  \item Кэш диска~--- компромисс между скоростью
+        и сохранностью данных.
+  \item Число vCPU не должно превышать физические ядра.
+  \item vhost и многоочередность ускоряют сеть.
+  \item Для серверных гостей отключайте видеокарту.
+  \item Профилируйте хост и гостя вместе: \cmd{steal time}
+        указывает на перегрузку хоста.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Почему virtio быстрее эмуляции e1000?
+  \item Чем \cmd{cache=none} отличается от \cmd{writeback}
+        и когда какой выбирать?
+  \item Почему нельзя давать гостю больше vCPU, чем ядер
+        у хоста?
+  \item Когда \cmd{host-passthrough} мешает?
+  \item Что означает высокий \cmd{steal time} в госте?
+\end{selfcheck}

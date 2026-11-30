@@ -1,0 +1,339 @@
+\chapter{Автоматизация и документация}
+
+\section{Зачем автоматизировать лабораторию}
+
+Ручные команды хороши для обучения, но плохи для повторения.
+Если окружение создаётся вручную, через месяц никто не сможет
+сказать, что именно было настроено, а воспроизвести стенд
+для новой задачи займёт часы.
+
+Автоматизация в контейнерном мире строится на трёх принципах.
+
+\begin{enumerate}
+  \item \textbf{Описание вместо действий.} Вы описываете
+        желаемое состояние, инструмент приводит систему
+        к нему.
+  \item \textbf{Идемпотентность.} Повторный запуск не меняет
+        результат и не ломает систему.
+  \item \textbf{Проверяемость.} После применения можно
+        убедиться, что состояние совпало с ожидаемым.
+\end{enumerate}
+
+\begin{defbox}[title={Определение: идемпотентность}]
+\textbf{Идемпотентность}~--- свойство операции давать один
+и тот же результат независимо от того, сколько раз её
+выполнили. Скрипт, который дописывает строку в файл, не
+идемпотентен; скрипт, который проверяет наличие строки
+и добавляет её только при отсутствии,~--- идемпотентен.
+\end{defbox}
+
+\section{Уровни автоматизации}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X X@{}}
+\toprule
+\textbf{Уровень} & \textbf{Инструменты} & \textbf{Когда достаточно} \\
+\midrule
+Скрипты оболочки & \cmd{sh}, \cmd{make} & один стенд,
+один администратор \\
+Декларативные файлы & \cmd{jail.conf}, XML, Compose,
+\cmd{cloud-init} & повторяемые окружения \\
+Шаблоны и генерация & Ansible, Terraform, шаблоны LXD & много
+окружений и хостов \\
+Оркестрация & Kubernetes, Nomad & production-нагрузки \\
+\bottomrule
+\end{tabularx}
+\caption{Уровни автоматизации}
+\label{tab:automation-levels}
+\end{table}
+
+Начинайте с нижнего уровня. Скрипт на двадцать строк,
+который действительно работает и понятен, полезнее сложной
+системы, которую никто не умеет отлаживать.
+
+\section{Скрипты, которые не стыдно показывать}
+
+\subsection{Общие правила}
+
+\begin{itemize}
+  \item \cmd{set -eu} в начале скрипта: остановка при ошибке
+        и при неопределённой переменной.
+  \item Явные пути и явные имена.
+  \item Проверка входных параметров.
+  \item Сообщения об ошибках с подсказкой, что делать.
+  \item Никаких \cmd{sudo} внутри без объяснения.
+  \item Логирование выполненных действий.
+\end{itemize}
+
+\subsection{Пример: создание джейла}
+
+\begin{code}[language=sh]
+#!/bin/sh
+set -eu
+
+name=${1:?usage: $0 <name> <address>}
+addr=${2:?usage: $0 <name> <address>}
+
+case "$name" in
+  *[!a-z0-9]*) echo "invalid name: $name" >&2; exit 2 ;;
+esac
+
+base="zroot/jails/base@14.5-clean"
+ds="zroot/jails/$name"
+path="/jails/$name"
+
+if zfs list "$ds" >/dev/null 2>&1; then
+  echo "dataset $ds already exists" >&2
+  exit 1
+fi
+
+if ifconfig vtnet0 | grep -q "inet $addr "; then
+  echo "address $addr already in use" >&2
+  exit 1
+fi
+
+zfs clone "$base" "$ds"
+zfs set "mountpoint=$path" "$ds"
+
+cat >> /etc/jail.conf <<EOF
+
+$name {
+    host.hostname = "$name.lab";
+    path = "$path";
+    ip4.addr = "$addr";
+    interface = "vtnet0";
+    mount.devfs;
+}
+EOF
+
+ifconfig vtnet0 alias "$addr/24"
+sysrc "ifconfig_vtnet0_alias${name}=inet $addr/24" >/dev/null
+service jail start "$name"
+echo "jail $name started at $addr"
+\end{code}
+
+Скрипт идемпотентен в главном: он отказывается работать,
+если ресурс уже существует, вместо того чтобы создавать
+дубликаты.
+
+\begin{warnbox}
+Скрипт дописывает блок в \file{/etc/jail.conf}. При удалении
+джейла блок останется, и повторное создание с тем же именем
+приведёт к двум блокам с одинаковым именем. Для реальной
+эксплуатации держите параметры в отдельных файлах и
+генерируйте \file{/etc/jail.conf} целиком.
+\end{warnbox}
+
+\subsection{Пример: сборка стенда}
+
+\begin{code}[language=sh]
+#!/bin/sh
+set -eu
+
+# docker
+docker compose -f compose/lab.yml up -d
+
+# lxc
+for n in web1 db1; do
+  lxc-info -n "$n" >/dev/null 2>&1 || \
+    lxc-create -n "$n" -t download -- -d debian -r bookworm -a amd64
+  lxc-info -n "$n" -sH | grep -q RUNNING || lxc-start -n "$n" -d
+done
+
+# проверка
+curl -fsS http://127.0.0.1:8080/ >/dev/null
+echo "lab is up"
+\end{code}
+
+\section{Инфраструктура как код}
+
+Все описания окружений должны лежать в Git.
+
+\begin{itemize}
+  \item \file{jail.conf} и devfs-правила;
+  \item XML-описания доменов libvirt (\cmd{virsh dumpxml});
+  \item конфигурации LXC и профили LXD;
+  \item Dockerfile, compose-файлы и \file{.dockerignore};
+  \item cloud-init файлы;
+  \item скрипты сборки и проверки.
+\end{itemize}
+
+\begin{tipbox}
+Храните в репозитории не только конфигурации, но и команды
+проверки: как убедиться, что окружение работает. Это
+превращает документацию в исполняемую и не даёт ей устареть.
+\end{tipbox}
+
+\section{Ansible для повторяемых хостов}
+
+Ansible полезен, когда нужно одинаково настроить несколько
+хостов. Минимальный пример плейбука для установки Docker.
+
+\begin{yaml}[language=yaml]
+- hosts: docker_hosts
+  become: true
+  tasks:
+    - name: Установить пакеты
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+
+    - name: Включить службу
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Создать каталог данных
+      ansible.builtin.file:
+        path: /srv/app
+        state: directory
+        mode: "0755"
+\end{yaml}
+
+Запуск:
+
+\begin{shell}[language=bash]
+$ ansible-playbook -i inventory.ini docker.yml --check
+$ ansible-playbook -i inventory.ini docker.yml
+\end{shell}
+
+Флаг \cmd{--check} показывает, что изменилось бы, не меняя
+систему. Это главное преимущество декларативного подхода.
+
+\begin{notebox}
+Плейбук выше устанавливает пакет \cmd{docker.io} из
+дистрибутива~--- версия может отставать. Для production
+используйте роль с официальным репозиторием и фиксацией
+версии.
+\end{notebox}
+
+\section{Документация}
+
+Документация~--- часть автоматизации, а не отдельная задача.
+
+\begin{description}[style=nextline]
+  \item[README репозитория] Что это, как поднять, как
+        проверить, как удалить.
+  \item[Карточки окружений] Адреса, роли, владельцы,
+        срок жизни.
+  \item[Runbook] Что делать при типовых авариях.
+  \item[Журнал изменений] Что, когда и зачем менялось.
+  \item[Схема] Сети, тома, зависимости между сервисами.
+\end{description}
+
+\begin{code}[language=sh]
+# lab
+
+## Быстрый старт
+    make up      # поднять стенд
+    make check   # проверить
+    make down    # остановить
+
+## Окружения
+| Имя  | Тип    | Адрес          | Владелец |
+|------|--------|----------------|----------|
+| web1 | LXC    | 10.0.3.50      | team-a   |
+| api  | Docker | 127.0.0.1:8080 | team-a   |
+
+## Аварии
+- web1 не отвечает -> `lxc-info -n web1`, затем
+  `lxc-start -F -n web1 -l TRACE`
+- порт занят -> `ss -lntp | grep 8080`
+\end{code}
+
+\section{Проверки}
+
+Автоматизация без проверок опасна: скрипт может \enquote{успешно}
+завершиться, ничего не сделав. Добавляйте проверки после
+каждого шага.
+
+\begin{code}[language=sh]
+wait_http() {
+  url=$1
+  i=0
+  while [ $i -lt 30 ]; do
+    if curl -fsS "$url" >/dev/null 2>&1; then
+      return 0
+    fi
+    i=$((i+1))
+    sleep 1
+  done
+  echo "timeout waiting for $url" >&2
+  return 1
+}
+
+wait_http http://127.0.0.1:8080/
+echo "ok"
+\end{code}
+
+\begin{tipbox}
+Проверяйте не только \enquote{процесс запущен}, но и
+\enquote{сервис отвечает}. Контейнер может быть в состоянии
+\cmd{running}, а приложение~--- падать при каждом запросе.
+\end{tipbox}
+
+\section{Типичные ошибки автоматизации}
+
+\begin{itemize}
+  \item скрипт без \cmd{set -eu}: ошибка проглочена,
+        дальнейшие шаги выполняются наугад;
+  \item отсутствие проверки существующих ресурсов:
+        дубликаты джейлов, контейнеров, правил файрвола;
+  \item секреты в аргументах командной строки, видные
+        в \cmd{ps};
+  \item \enquote{временные} правки прямо на сервере, мимо
+        репозитория;
+  \item отсутствие отката: скрипт умеет создавать, но не
+        удалять;
+  \item чрезмерная сложность: три уровня абстракции ради
+        одного контейнера.
+\end{itemize}
+
+\begin{labbox}{Автоматизированный стенд}
+\begin{enumerate}
+  \item Создайте репозиторий \cmd{lab} с каталогами
+        \file{compose}, \file{conf}, \file{scripts}.
+  \item Напишите \file{Makefile} с целями \cmd{up},
+        \cmd{check}, \cmd{down}.
+  \item Вынесите конфигурации джейлов и compose-файлы
+        в репозиторий.
+  \item Добавьте скрипт проверки, который ждёт ответа
+        HTTP и проверяет базу.
+  \item Добавьте \cmd{docs/runbook.md} с тремя типовыми
+        авариями.
+  \item Проверьте, что после \cmd{make down \&\& make up}
+        стенд возвращается в рабочее состояние.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Автоматизация строится на описании состояния,
+        идемпотентности и проверках.
+  \item Начинайте со скриптов и декларативных файлов,
+        усложняйте по необходимости.
+  \item Все конфигурации окружений храните в Git.
+  \item Ansible удобен для настройки нескольких хостов;
+        \cmd{--check} показывает план изменений.
+  \item Документация должна быть исполняемой и проверяемой.
+  \item Проверяйте, что сервис отвечает, а не только что
+        процесс запущен.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Что такое идемпотентность и почему она важна
+        для скриптов?
+  \item Зачем в скриптах \cmd{set -eu}?
+  \item Какие файлы конфигурации стоит хранить в Git и почему?
+  \item Чем \cmd{--check} в Ansible полезен перед применением?
+  \item Почему проверка \enquote{контейнер запущен}
+        недостаточна?
+\end{selfcheck}

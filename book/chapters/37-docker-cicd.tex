@@ -1,0 +1,307 @@
+\chapter{Docker в CI/CD}
+\label{ch:docker-cicd}
+
+\section{Зачем Docker в конвейере}
+
+Конвейер непрерывной интеграции должен собирать, тестировать
+и публиковать приложение в среде, максимально похожей на
+production. Docker решает три задачи сразу.
+
+\begin{enumerate}
+  \item \textbf{Воспроизводимость.} Сборка выполняется в образе
+        с зафиксированными версиями инструментов.
+  \item \textbf{Изоляция.} Задачи разных проектов не мешают
+        друг другу на общем агенте.
+  \item \textbf{Доставка.} Результат~--- образ, который
+        передаётся в реестр и запускается где угодно.
+\end{enumerate}
+
+\begin{defbox}[title={Определение: артефакт сборки}]
+\textbf{Артефакт}~--- результат конвейера, который передаётся
+дальше: образ, архив, пакет или бинарник. В контейнерном
+процессе артефактом почти всегда является образ с тегом
+и digest.
+\end{defbox}
+
+\section{Типовой конвейер}
+
+Этапы почти всегда одинаковы.
+
+\begin{enumerate}
+  \item \textbf{Lint.} Проверка Dockerfile и кода.
+  \item \textbf{Build.} Сборка образа.
+  \item \textbf{Test.} Модульные и интеграционные тесты.
+  \item \textbf{Scan.} Сканирование уязвимостей.
+  \item \textbf{Push.} Публикация в реестр.
+  \item \textbf{Deploy.} Обновление окружения.
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize,
+  every node/.style={align=center},
+  stage/.style={draw=accent!55!black, fill=accent!7, rounded corners=2pt,
+    minimum width=2.0cm, minimum height=0.95cm, inner sep=3pt},
+  store/.style={draw=accent2!70!black, fill=accent2!8, dashed,
+    rounded corners=2pt, minimum width=2.3cm, minimum height=0.95cm, inner sep=3pt},
+  arr/.style={-Latex, thick, accent!70},
+]
+  \node[stage] (code) {код\\в Git};
+  \node[stage, right=5mm of code] (lint) {lint};
+  \node[stage, right=5mm of lint] (build) {build};
+  \node[stage, right=5mm of build] (test) {test};
+  \node[stage, right=5mm of test] (scan) {scan};
+  \node[store, right=5mm of scan] (reg) {реестр\\образов};
+  \node[stage, below=8mm of reg] (deploy) {deploy};
+
+  \draw[arr] (code) -- (lint);
+  \draw[arr] (lint) -- (build);
+  \draw[arr] (build) -- (test);
+  \draw[arr] (test) -- (scan);
+  \draw[arr] (scan) -- (reg);
+  \draw[arr] (reg) -- (deploy);
+\end{tikzpicture}
+\caption{Типовой контейнерный конвейер}
+\label{fig:cicd-pipeline}
+\end{figure}
+
+\section{Сборка в конвейере}
+
+\subsection{Кэш}
+
+Без кэша каждая сборка начинается с нуля. BuildKit умеет
+хранить кэш в реестре:
+
+\begin{code}[language=bash]
+$ docker buildx build \
+    --cache-from type=registry,ref=ghcr.io/acme/api:buildcache \
+    --cache-to type=registry,ref=ghcr.io/acme/api:buildcache,mode=max \
+    --push -t ghcr.io/acme/api:$GIT_SHA .
+\end{code}
+
+\begin{description}[style=nextline]
+  \item[\texttt{--cache-from}] Откуда брать кэш слоёв.
+  \item[\texttt{--cache-to}] Куда сохранять кэш после сборки.
+  \item[\texttt{mode=max}] Кэшировать все стадии, а не только
+        финальную.
+\end{description}
+
+\subsection{Теги}
+
+Хорошая стратегия тегов:
+
+\begin{itemize}
+  \item \cmd{sha}~--- уникальный тег по коммиту, для отката;
+  \item \cmd{latest}~--- только для удобных экспериментов,
+        не для production;
+  \item семантические версии \cmd{1.4.2}~--- для релизов;
+  \item \cmd{branch-name}~--- для сборок веток
+        в тестовых окружениях.
+\end{itemize}
+
+\begin{shell}[language=bash]
+$ TAG=${GIT_SHA::12}
+$ docker build -t "ghcr.io/acme/api:$TAG" -t ghcr.io/acme/api:latest .
+$ docker push "ghcr.io/acme/api:$TAG"
+$ docker push ghcr.io/acme/api:latest
+\end{shell}
+
+\begin{notebox}
+Образ, помеченный \cmd{latest}, может измениться в любой момент.
+Для production фиксируйте digest: \cmd{api@sha256:...}. Тогда
+развёртывание воспроизводимо, даже если тег перезаписали.
+\end{notebox}
+
+\section{Пример для GitHub Actions}
+
+Учебный workflow собирает статический сайт из каталога
+\file{book/examples/site}, публикует его в GHCR и подписывает
+индекс образа. Скопируйте \file{publish-image.yml} из этого
+каталога в \file{.github/workflows/} учебного репозитория.
+Откройте вкладку Actions и запустите workflow вручную из ветки
+\cmd{main}. У репозитория должно быть право публиковать пакет
+в GHCR. Шаг публикации возвращает digest, который передаётся
+Cosign и выводится в сводку запуска.
+
+{\codesetup
+\lstinputlisting[language=yaml]{examples/site/publish-image.yml}}
+
+Пример охватывает сборку, публикацию и подпись. При адаптации
+для своего приложения добавьте тесты перед публикацией,
+а проверку подписи по digest~--- перед развёртыванием
+(см. главу~\ref{ch:supply-chain}).
+
+\section{Тесты внутри контейнера}
+
+Есть два подхода.
+
+\textbf{Тестировать внутри того же образа.} Плюс: та же среда,
+что в production. Минус: в образ попадают тестовые
+зависимости.
+
+\textbf{Тестировать в отдельной стадии.} В многоэтапной сборке
+стадия \cmd{test} запускается отдельно, а в финальный образ
+попадают производственные зависимости и файлы приложения.
+
+\begin{code}[language=dockerfile]
+FROM node:22-bookworm AS deps
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+
+FROM deps AS test
+COPY . .
+RUN npm run lint && npm test
+
+FROM deps AS prod
+COPY . .
+RUN npm run build && npm prune --omit=dev
+USER node
+CMD ["node", "dist/server.js"]
+\end{code}
+
+Сборка только нужной стадии:
+
+\begin{shell}[language=bash]
+$ docker build --target test -t app:test .
+$ docker build --target prod -t app:prod .
+\end{shell}
+
+\section{Развёртывание}
+
+\subsection{Обновление на одном сервере}
+
+Простейший способ~--- заменить контейнер.
+
+\begin{code}[language=sh]
+#!/bin/sh
+set -eu
+image="$1"
+
+docker pull "$image"
+docker stop api || true
+docker rm api || true
+docker run -d --name api \
+  --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  "$image"
+\end{code}
+
+Проблема: короткий простой. Для сервисов без требований
+к доступности это приемлемо, для остальных~--- нет.
+
+\subsection{Compose и пересоздание}
+
+\begin{shell}[language=bash]
+$ docker compose pull
+$ docker compose up -d --remove-orphans
+\end{shell}
+
+Compose пересоздаёт только изменившиеся сервисы. Но простой
+всё равно возможен: контейнер останавливается и запускается
+заново.
+
+\subsection{Сине-зелёное развёртывание}
+
+Две копии сервиса за обратным прокси. Новая версия поднимается
+рядом, проверяется и только потом переключается трафик.
+
+\begin{enumerate}
+  \item Запустить \cmd{api-green} на другом порту.
+  \item Дождаться healthcheck.
+  \item Переключить прокси на новый бэкенд.
+  \item Остановить \cmd{api-blue}.
+\end{enumerate}
+
+Это уже задача оркестратора или прокси, но идея полезна
+и на одном сервере.
+
+\section{Секреты в конвейере}
+
+\begin{itemize}
+  \item Секреты хранятся в хранилище CI, а не в репозитории.
+  \item Для сборки используйте \cmd{--secret}, а не \cmd{ARG}.
+  \item Не печатайте секреты в логах; маскируйте вывод.
+  \item Ограничьте права токена реестра: только push нужного
+        репозитория.
+  \item Для production-доступа используйте отдельные
+        учётные записи с минимальными правами.
+\end{itemize}
+
+\begin{code}[language=dockerfile]
+# syntax=docker/dockerfile:1
+FROM python:3.13-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN --mount=type=secret,id=pip_conf \
+    PIP_CONFIG_FILE=/run/secrets/pip_conf \
+    pip install --no-cache-dir -r requirements.txt
+COPY . .
+CMD ["python", "app.py"]
+\end{code}
+
+Сборка:
+
+\begin{shell}[language=bash]
+$ docker build --secret id=pip_conf,src=$HOME/.pip/pip.conf -t app .
+\end{shell}
+
+\section{Чек-лист конвейера}
+
+\begin{enumerate}
+  \item Сборка воспроизводима: базовый образ зафиксирован
+        по digest или версии.
+  \item Кэш настроен и не ломает корректность.
+  \item Тесты выполняются в отдельной стадии.
+  \item Образ сканируется на уязвимости.
+  \item Тег по коммиту и digest сохраняются в артефактах.
+  \item Секреты не попадают в слои и логи.
+  \item Развёртывание можно откатить одной командой.
+  \item Есть healthcheck и проверка после выката.
+\end{enumerate}
+
+\begin{warnbox}
+Не собирайте образ на production-сервере из рабочего каталога.
+Сборка должна происходить в CI из коммита, а сервер~--- только
+запускать готовый образ. Иначе \enquote{что собрали, то
+и работает} превращается в гадание.
+\end{warnbox}
+
+\begin{labbox}{Собственный мини-конвейер}
+\begin{enumerate}
+  \item Создайте репозиторий с простым приложением
+        и Dockerfile.
+  \item Настройте локальный реестр:
+        \cmd{docker run -d -p 5000:5000 --name registry registry:2}.
+  \item Соберите образ с тегом по хешу коммита
+        и отправьте в локальный реестр.
+  \item Напишите скрипт, который собирает, тестирует,
+        отправляет и перезапускает контейнер.
+  \item Добавьте шаг отката на предыдущий тег.
+  \item Проверьте, что при падении тестов публикация
+        не происходит.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Docker делает сборку воспроизводимой и изолированной.
+  \item Конвейер: lint, build, test, scan, push, deploy.
+  \item Кэш BuildKit в реестре ускоряет повторные сборки.
+  \item Тесты лучше выносить в отдельную стадию сборки.
+  \item Для production фиксируйте digest, а не только тег.
+  \item Секреты передаются через \cmd{--secret} и хранилище CI.
+  \item Откат должен быть одной командой.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Зачем нужен кэш сборки в реестре?
+  \item Почему тег \cmd{latest} опасен для production?
+  \item Чем \cmd{--secret} лучше \cmd{ARG} при сборке?
+  \item Как избежать простоя при обновлении контейнера?
+  \item Что должно быть в артефактах конвейера, чтобы откат
+        был возможен?
+\end{selfcheck}

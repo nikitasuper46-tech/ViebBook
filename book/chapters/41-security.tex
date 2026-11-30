@@ -1,0 +1,542 @@
+\chapter{Безопасность}
+\label{ch:security}
+
+Изоляция снижает последствия ошибок, но не отменяет их. Ошибка
+в Dockerfile, лишняя привилегия, пароль в слое образа или доступ
+к сокету Docker сводят защиту на нет. В главе собраны общие
+принципы и практические меры для всех четырёх технологий.
+
+\section{Модель угроз}
+
+Перед настройкой защиты ответьте на три вопроса.
+
+\begin{enumerate}
+  \item \textbf{Кто может запускать код?} Только доверенные
+        администраторы или внешние пользователи?
+  \item \textbf{Что может потеряться?} Данные, деньги, репутация,
+        доступ к другим системам.
+  \item \textbf{От чего защищаемся?} Ошибки, любопытный
+        пользователь, целенаправленная атака, вредоносный
+        плагин.
+\end{enumerate}
+
+\begin{defbox}[title={Определение: граница доверия}]
+\textbf{Граница доверия}~--- раздел между кодом и данными,
+которым вы доверяете, и всем остальным. Всё, что пересекает
+границу, должно проверяться: сетевой ввод, образы, плагины,
+файлы от пользователей.
+\end{defbox}
+
+В контейнере и jail граница доверия проходит по ядру. Если
+код по другую сторону недоверенный, нужна виртуальная машина
+или физическое разделение.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}XX@{}}
+\toprule
+\textbf{Риск} & \textbf{Мера} \\
+\midrule
+уязвимости в базовом образе и зависимостях & минимальный образ,
+регулярная пересборка, сканирование \\
+лишние привилегии процесса & \cmd{USER}, \cmd{--cap-drop},
+\cmd{no-new-privileges} \\
+секреты в образе или истории сборки & \file{.dockerignore},
+\flag{--secret}, менеджер секретов \\
+доступ к сокету Docker & не монтировать в контейнеры, использовать
+proxy или rootless \\
+заражённый образ из реестра & официальные источники, digest, подписи,
+SBOM \\
+атака через общее ядро & актуальное ядро, rootless, gVisor/Kata
+для недоверенного кода \\
+исчерпание ресурсов & лимиты памяти, CPU, числа процессов \\
+открытые наружу порты & публикация только нужного, \cmd{127.0.0.1},
+внутренние сети \\
+\bottomrule
+\end{tabularx}
+\caption{Типичные риски контейнерных окружений}
+\label{tab:security-risks}
+\end{table}
+
+\begin{warnbox}
+Контейнер не является песочницей для недоверенного кода по
+умолчанию. Если вы запускаете чужой код, выбирайте виртуальную
+машину с отдельным ядром, а контейнер используйте только как
+дополнительный слой защиты.
+\end{warnbox}
+
+\section{Общие правила}
+
+\begin{itemize}
+  \item \textbf{Обновляйте всё.} Хост, ядро, гипервизор, QEMU,
+        libvirt, LXC, Docker Engine, гостевые системы,
+        приложения и базовые образы.
+  \item \textbf{Минимум прав.} Не запускайте от root без
+        необходимости, убирайте лишние capabilities,
+        не давайте доступ к \file{/dev}.
+  \item \textbf{Минимум сетевой экспозиции.} Наружу~--- только
+        необходимые порты. Административные интерфейсы~---
+        только через VPN или SSH-туннель.
+  \item \textbf{Не доверяйте образам.} Скачивайте из
+        официальных источников, проверяйте подписи и хеши.
+  \item \textbf{Логируйте.} Без журналов вы не узнаете
+        о проблеме.
+  \item \textbf{Резервируйте.} Изоляция не спасает от потери
+        данных.
+\end{itemize}
+
+\begin{defbox}
+\textbf{Принцип минимальных привилегий}: процесс получает только
+те права, файлы и сетевые доступы, которые нужны ему для работы.
+Всё остальное отключено по умолчанию.
+\end{defbox}
+
+\begin{warnbox}
+Самая опасная настройка~--- \enquote{сделать, чтобы
+заработало} без понимания. \cmd{--privileged},
+\cmd{apparmor.profile = unconfined},
+\cmd{allow.mount} и отключённый SELinux почти всегда означают
+отсутствие границы.
+\end{warnbox}
+
+\section{Секреты}
+
+Секреты~--- пароли, ключи, токены~--- не должны попадать
+в образы, конфигурации и репозитории.
+
+\begin{itemize}
+  \item не передавайте секреты через переменные окружения,
+        если их видно в \cmd{ps} или \cmd{/proc};
+  \item используйте файлы с правами \cmd{600} или
+        специализированные хранилища (Vault, SOPS, KMS);
+  \item в cloud-init не храните долгоживущие пароли;
+  \item для SSH используйте ключи и отключайте вход по паролю;
+  \item ротируйте секреты при подозрении на утечку.
+\end{itemize}
+
+В Docker секреты нельзя хранить в образе: слои сохраняются,
+\cmd{docker history} и сканеры их видят. Не используйте \cmd{ARG}
+для паролей и исключайте \file{.env} через \file{.dockerignore}.
+Compose поддерживает секреты-файлы:
+
+\begin{code}[language=composeyaml]
+services:
+  api:
+    image: api:1.0
+    secrets:
+      - db_password
+
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+\end{code}
+
+Внутри контейнера секрет появится как файл
+\file{/run/secrets/db\_password} с правами только для чтения.
+В Swarm тот же синтаксис использует зашифрованное хранилище
+менеджера.
+
+\begin{notebox}
+Образ контейнера или виртуальной машины~--- это файл.
+Всё, что вы положили внутрь, может быть извлечено.
+Не рассчитывайте, что удаление файла в следующем слое
+скроет его содержимое.
+\end{notebox}
+
+\section{Docker}
+
+\subsection{Запуск без root}
+
+По умолчанию процесс в контейнере работает от \cmd{root}. Если
+приложение скомпрометировано, атакующий получает root внутри
+контейнера~--- и, при ошибке в конфигурации, путь к хосту.
+
+\begin{code}[language=dockerfile]
+FROM python:3.13-slim
+
+RUN groupadd --gid 10001 app \
+ && useradd --uid 10001 --gid app --create-home app
+
+WORKDIR /app
+COPY --chown=app:app . .
+RUN pip install --no-cache-dir -r requirements.txt
+
+USER 10001:10001
+CMD ["python", "app.py"]
+\end{code}
+
+\begin{itemize}
+  \item \cmd{USER} в Dockerfile задаёт пользователя по умолчанию.
+  \item \cmd{--user 10001:10001} в \cmd{docker run} переопределяет его.
+  \item В Kubernetes удобнее числовые UID: они не зависят от
+        \file{/etc/passwd} образа.
+\end{itemize}
+
+\begin{code}[language=bash]
+$ docker run -d --name api \
+    --user 10001:10001 \
+    --read-only \
+    --tmpfs /tmp:size=32m \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    --pids-limit=200 \
+    --memory=512m --cpus=1 \
+    api:1.0
+\end{code}
+
+\begin{itemize}
+  \item \flag{--read-only} делает корневую файловую систему только для
+        чтения; запись возможна в тома и \cmd{tmpfs}.
+  \item \flag{--cap-drop=ALL} убирает все Linux capabilities; при
+        необходимости добавьте одну: \flag{--cap-add=NET\_BIND\_SERVICE}.
+  \item \flag{--security-opt=no-new-privileges:true} запрещает
+        программы с setuid повышать права.
+  \item \flag{--pids-limit} защищает от fork-бомб.
+\end{itemize}
+
+\begin{warnbox}
+\flag{--privileged} отключает большинство ограничений: контейнер
+получает доступ к устройствам, все capabilities и зачастую может
+влиять на хост. Не используйте его, если точно не понимаете,
+зачем он нужен.
+\end{warnbox}
+
+\subsection{User namespaces и rootless}
+
+В обычном режиме \cmd{root} внутри контейнера~--- это тот же UID~0,
+что и на хосте, но с ограниченными возможностями. User namespaces
+отображают внутренние UID на непривилегированные внешние.
+
+\begin{code}[language=sh]
+{
+  "userns-remap": "default"
+}
+\end{code}
+
+Это фрагмент \file{/etc/docker/daemon.json}; после перезапуска демон
+переотобразит UID и GID. Побочный эффект: существующие тома и образы
+могут стать недоступны, а права на привязанные каталоги придётся
+согласовывать.
+
+Rootless-режим (раздел~28.4.2) идёт дальше: весь демон работает
+от обычного пользователя. Для рабочих станций и CI это хороший
+компромисс между удобством и безопасностью.
+
+\begin{notebox}
+Rootless и user namespaces не отменяют уязвимости ядра, но снижают
+последствия: процесс с UID~0 внутри контейнера не является root
+на хосте.
+\end{notebox}
+
+\subsection{Безопасность образов}
+
+Чем меньше в образе пакетов и утилит, тем меньше поверхность атаки.
+Порядок предпочтений: \cmd{scratch} или distroless~$\rightarrow$
+\cmd{alpine}/slim~$\rightarrow$ полный дистрибутив.
+
+\begin{code}[language=dockerfile]
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/app /app
+ENTRYPOINT ["/app"]
+\end{code}
+
+Сканируйте не только финальный образ, но и базовый:
+
+\begin{code}[language=bash]
+$ docker scout cves api:1.0
+$ trivy image --severity HIGH,CRITICAL api:1.0
+$ docker history --no-trunc api:1.0
+$ docker buildx build --sbom=true --provenance=true --push -t api:1.0 .
+\end{code}
+
+Уязвимость в \cmd{python:3.13-slim} перейдёт во все производные
+образы. Подпись и проверка подписи позволяют разрешать к запуску
+только образы, собранные доверенным конвейером:
+
+\begin{code}[language=bash]
+$ cosign verify --certificate-identity-regexp '.*' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    ghcr.io/acme/api:1.0
+\end{code}
+
+\subsection{Сокет Docker}
+
+Монтирование \file{/var/run/docker.sock} в контейнер даёт ему
+возможность управлять демоном, а значит~--- запускать привилегированные
+контейнеры и монтировать каталоги хоста. Это фактически root.
+
+\begin{code}[language=bash]
+# Опасно: контейнер получает управление Docker на хосте
+$ docker run -v /var/run/docker.sock:/var/run/docker.sock my-ci-image
+\end{code}
+
+Безопасные альтернативы:
+
+\begin{itemize}
+  \item \textbf{proxy}~--- \cmd{docker-socket-proxy} разрешает только
+        нужные методы API;
+  \item \textbf{отдельный демон} в rootless-режиме или в виртуальной
+        машине для CI;
+  \item \textbf{SSH-контекст} вместо проброса сокета;
+  \item \textbf{BuildKit-демон} с ограниченным набором операций.
+\end{itemize}
+
+\subsection{Сеть}
+
+\begin{itemize}
+  \item Публикуйте только необходимые порты и по возможности
+        на \cmd{127.0.0.1}.
+  \item Не используйте \flag{--network host} без необходимости.
+  \item Для внутренних сервисов создавайте сеть с флагом
+        \flag{--internal}: у неё нет выхода наружу.
+  \item Не смешивайте в одной сети сервисы разных уровней доверия.
+\end{itemize}
+
+\begin{code}[language=bash]
+$ docker network create --internal backend
+\end{code}
+
+\subsection{Ограничения ресурсов}
+
+Лимиты~--- не только производительность, но и защита от атак
+на истощение.
+
+\begin{code}[language=bash]
+$ docker run -d --name api \
+    --memory=512m --memory-swap=512m \
+    --cpus=1 \
+    --pids-limit=200 \
+    --ulimit nofile=1024:2048 \
+    api:1.0
+\end{code}
+
+В Compose те же параметры задаются в \cmd{deploy.resources.limits}
+и \cmd{pids\_limit} (в зависимости от версии Compose).
+
+\subsection{Аудит и чек-лист Docker}
+
+\begin{itemize}
+  \item \textbf{Docker Bench for Security}~--- скрипт проверки
+        конфигурации демона и хоста по рекомендациям CIS.
+  \item \textbf{Регулярные обновления}~--- ядро, Docker Engine,
+        базовые образы.
+  \item \textbf{Логи аудита}~--- кто запускал контейнеры и с какими
+        привилегиями.
+  \item \textbf{Политики}~--- запрет \flag{--privileged},
+        обязательные лимиты, разрешённые реестры.
+\end{itemize}
+
+\begin{enumerate}
+  \item Процесс работает не от root, UID зафиксирован.
+  \item Корневая файловая система только для чтения, запись~--- в тома.
+  \item Сброшены capabilities, включён \cmd{no-new-privileges}.
+  \item Заданы лимиты памяти, CPU и числа процессов.
+  \item Секретов нет в образе, истории и переменных окружения.
+  \item Образ собран из минимальной базы и просканирован.
+  \item Базовые образы зафиксированы по версии или digest.
+  \item Наружу опубликованы только нужные порты.
+  \item Сокет Docker не смонтирован в приложение.
+  \item Настроены healthcheck, логи и обновление базовых образов.
+\end{enumerate}
+
+\section{BSD Jails}
+
+Чек-лист укрепления:
+
+\begin{enumerate}
+  \item Держите базовую систему и пакеты обновлёнными:
+        \cmd{freebsd-update}, \cmd{pkg upgrade}.
+  \item Не включайте \cmd{allow.mount}, \cmd{allow.raw\_sockets},
+        \cmd{allow.sysvipc} без необходимости.
+  \item Давайте jail только нужные IP-адреса и не
+        используйте \cmd{inherit} для публичных служб.
+  \item Монтируйте данные, которые не нужно менять,
+        только для чтения.
+  \item Используйте \cmd{children.max}, \cmd{securelevel}
+        и ограничения \cmd{rctl}.
+  \item Не пробрасывайте \file{/dev} целиком; используйте
+        devfs-правила.
+  \item Разделяйте службы по джейлам: веб-сервер, база
+        и кэш не должны жить в одном jail.
+  \item Ограничьте доступ к консоли jail и журналам.
+  \item Для VNET настройте собственный файрвол внутри jail.
+  \item Проверяйте, что внутри jail нет лишних
+        setuid-программ и SSH-доступа наружу.
+\end{enumerate}
+
+\begin{code}[language=jailconf]
+web {
+    host.hostname = "web.lab";
+    path = "/jails/web";
+    ip4.addr = "192.168.122.150";
+    interface = "vtnet0";
+    mount.devfs;
+    devfs_ruleset = 4;
+    children.max = 0;
+    securelevel = 2;
+    allow.raw_sockets;
+}
+\end{code}
+
+Не копируйте этот пример бездумно: \cmd{allow.raw\_sockets}
+нужен не всем, а \cmd{securelevel = 2} может помешать
+некоторым приложениям.
+
+\section{KVM и libvirt}
+
+\begin{enumerate}
+  \item Обновляйте QEMU, libvirt и прошивки. Уязвимости
+        гипервизора~--- редкость, но цена высока.
+  \item Запускайте QEMU от непривилегированного пользователя
+        (libvirt делает это по умолчанию).
+  \item Не отключайте seccomp и AppArmor/SELinux для QEMU.
+  \item Не давайте гостю доступ к физическим устройствам
+        без необходимости. PCI passthrough и USB-проброс
+        увеличивают риск.
+  \item VNC и SPICE слушайте только на \cmd{127.0.0.1}
+        и подключайтесь через SSH-туннель.
+  \item Разделяйте сети гостей: публичные, внутренние
+        и административные.
+  \item Ограничивайте ресурсы через \cmd{memtune},
+        \cmd{schedinfo} и квоты хранилища.
+  \item Проверяйте происхождение ISO и cloud-образов.
+  \item Делайте резервные копии и проверяйте восстановление.
+  \item Не храните секреты в XML домена в открытом виде;
+        используйте \cmd{virsh secret} или внешнее хранилище.
+\end{enumerate}
+
+\begin{warnbox}
+Проброс USB-устройства гостю может дать доступ к
+контроллеру, который видит больше, чем одно устройство.
+Пробрасывайте только то, что действительно нужно,
+и понимайте, какие устройства остаются на хосте.
+\end{warnbox}
+
+\section{LXC и LXD}
+
+\begin{enumerate}
+  \item По умолчанию используйте непривилегированные
+        контейнеры.
+  \item Настройте \file{/etc/subuid}, \file{/etc/subgid}
+        и \file{/etc/lxc/lxc-usernet} минимально необходимым
+        пользователям.
+  \item Уберите опасные capabilities:
+        \cmd{sys\_admin}, \cmd{sys\_module}, \cmd{sys\_rawio}.
+  \item Не отключайте AppArmor/SELinux и seccomp.
+  \item Не запускайте \cmd{lxc.apparmor.profile = unconfined}
+        в production.
+  \item Ограничьте память, CPU и число процессов.
+  \item Не монтируйте в контейнер системные каталоги хоста.
+  \item Не давайте контейнеру доступ к Docker-сокету хоста.
+  \item Обновляйте шаблоны и базовые образы.
+  \item Для LXD используйте проекты и квоты, чтобы
+        ограничить ресурсы команд.
+\end{enumerate}
+
+\begin{code}[language=sh]
+lxc.cap.drop = sys_module sys_rawio sys_admin mac_admin
+lxc.cgroup2.memory.max = 512M
+lxc.cgroup2.pids.max = 200
+lxc.apparmor.profile = generated
+\end{code}
+
+\section{Сеть и доступ}
+
+\begin{itemize}
+  \item публикуйте только необходимые порты;
+  \item административные интерфейсы (VNC, SSH, API)~---
+        только на localhost или через VPN;
+  \item используйте отдельные сети для management
+        и приложений;
+  \item включите файрвол на хосте и внутри гостей;
+  \item ограничьте исходящие соединения, если приложению
+        не нужен весь интернет;
+  \item включите журналирование отказов файрвола.
+\end{itemize}
+
+\section{Мониторинг и реакция}
+
+Минимальный набор:
+
+\begin{itemize}
+  \item журналы хоста и гостей;
+  \item метрики CPU, памяти, диска и сети;
+  \item проверка доступности служб;
+  \item оповещения о заполнении диска и OOM;
+  \item регулярная проверка обновлений;
+  \item журнал изменений конфигураций.
+\end{itemize}
+
+\begin{tipbox}
+Заведите привычку хранить конфигурации в Git: \file{jail.conf},
+XML доменов, \file{config} контейнеров, Dockerfile и compose-файлы.
+Это упрощает восстановление и показывает, что менялось.
+\end{tipbox}
+
+\section{Чек-лист перед публикацией}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X c@{}}
+\toprule
+\textbf{Проверка} & \textbf{Что сделать} & \textbf{Да} \\
+\midrule
+Обновления & хост, гипервизор, гости, приложения & \\
+Права & минимум привилегий, нет root без нужды & \\
+Сеть & открыты только нужные порты & \\
+Секреты & вне образов и репозиториев & \\
+Резервные копии & есть и проверены & \\
+Мониторинг & журналы и оповещения & \\
+Доступ & SSH по ключам, VNC на localhost & \\
+Документация & схема, адреса, процедуры & \\
+\bottomrule
+\end{tabularx}
+\caption{Минимальный чек-лист}
+\label{tab:security-checklist}
+\end{table}
+
+\begin{labbox}{Аудит стенда}
+\begin{enumerate}
+  \item Проверьте, от какого пользователя работают процессы
+        jail, QEMU, LXC и Docker.
+  \item Найдите контейнеры и домены, у которых отключены
+        AppArmor/SELinux или включены лишние привилегии.
+  \item Проверьте, какие порты слушают хост и гости:
+        \cmd{ss -lntp}.
+  \item Найдите файлы с паролями и ключами в образах
+        и конфигурациях.
+  \item Убедитесь, что VNC слушает только localhost.
+  \item Проверьте, что резервная копия восстанавливается.
+  \item Составьте список из трёх самых важных исправлений
+        и выполните их.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Безопасность контейнера или jail определяется
+        конфигурацией, а не названием технологии.
+  \item Общее ядро~--- главный риск; для недоверенного кода
+        нужна виртуальная машина.
+  \item Минимум привилегий, обновления и сетевая экспозиция~---
+        три главных направления работы.
+  \item Секреты не должны попадать в образы и репозитории.
+  \item Сокет Docker равносилен root; используйте proxy, rootless
+        или отдельный демон.
+  \item Резервные копии и мониторинг обязательны независимо
+        от выбранного инструмента.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Почему \cmd{--privileged} опасен?
+  \item Чем непривилегированный контейнер защищает хост?
+  \item Почему секрет в \cmd{ARG} считается утёкшим?
+  \item Чем опасен смонтированный \file{/var/run/docker.sock}?
+  \item Какие меры снижают риск запуска заражённого образа?
+  \item Какие опции jail ослабляют изоляцию и почему?
+  \item Что входит в минимальный чек-лист перед публикацией?
+\end{selfcheck}

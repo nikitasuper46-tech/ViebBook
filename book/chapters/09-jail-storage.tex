@@ -1,0 +1,276 @@
+\chapter{Хранение, шаблоны и тонкие джейлы}
+\label{ch:jail-storage}
+
+\section{Проблема копирования}
+
+Если для каждого jail копировать полную базовую систему FreeBSD,
+быстро закончится место. Одна установка занимает 1--2~ГБ; десять
+джейлов~--- уже десятки гигабайт, хотя 95\% файлов у них одинаковы.
+
+Есть два способа сэкономить:
+
+\begin{itemize}
+  \item \textbf{Клоны ZFS.} Данные общие, пока файлы не изменяются.
+        Каждый jail получает собственный набор данных, но занимает
+        место только на свои изменения.
+  \item \textbf{Тонкие джейлы на nullfs.} Базовая система
+        монтируется в каждый jail только для чтения, а собственные
+        каталоги (\file{/etc}, \file{/var}, \file{/root}) остаются
+        отдельными.
+\end{itemize}
+
+Оба подхода применяются на практике, часто вместе.
+
+\section{Базовый набор данных}
+
+Создадим эталонную установку, с которой будем делать клоны.
+
+\begin{shell}[language=bash]
+# zfs create -o mountpoint=/jails zroot/jails
+# zfs create zroot/jails/base
+# bsdinstall jail /jails/base
+# cp /etc/resolv.conf /jails/base/etc/resolv.conf
+# cp /etc/localtime   /jails/base/etc/localtime
+# zfs snapshot zroot/jails/base@14.5-clean
+\end{shell}
+
+Снимок фиксирует чистое состояние. Дальше клонируем его под каждый
+новый jail:
+
+\begin{shell}[language=bash]
+# zfs clone zroot/jails/base@14.5-clean zroot/jails/www
+# zfs set mountpoint=/jails/www zroot/jails/www
+# zfs list -o name,used,refer,mountpoint -r zroot/jails
+\end{shell}
+
+Клон выглядит как полноценный каталог, но физически разделяет
+блоки с базой. Изменения в \file{/jails/www} не затрагивают
+\file{/jails/base}.
+
+\begin{defbox}[title={Определение: клон ZFS}]
+\textbf{Клон}~--- записываемый набор данных, созданный из снимка.
+Изначально он ссылается на те же блоки, что и снимок, и занимает
+минимум места. При изменении файлов ZFS копирует только изменённые
+блоки (copy-on-write).
+\end{defbox}
+
+\section{Тонкий jail на nullfs}
+
+Иногда нужно, чтобы все джейлы использовали одну и ту же базовую
+систему и обновлялись одновременно. Тогда строят тонкий jail.
+
+Идея: в корне jail лежат только изменяемые каталоги, а системные
+каталоги монтируются из базы только для чтения.
+
+\begin{shell}[language=bash]
+# mkdir -p /jails/thin/{bin,sbin,lib,libexec,usr,etc,var,root,tmp,dev}
+# chmod 1777 /jails/thin/tmp
+# cp -a /jails/base/etc/. /jails/thin/etc/
+# cp -a /jails/base/var/. /jails/thin/var/
+\end{shell}
+
+Создадим \file{/etc/fstab.thin}:
+
+\begin{code}[language=sh]
+/jails/base/bin     /jails/thin/bin     nullfs ro 0 0
+/jails/base/sbin    /jails/thin/sbin    nullfs ro 0 0
+/jails/base/lib     /jails/thin/lib     nullfs ro 0 0
+/jails/base/libexec /jails/thin/libexec nullfs ro 0 0
+/jails/base/usr     /jails/thin/usr     nullfs ro 0 0
+\end{code}
+
+И укажем его в конфигурации jail:
+
+\begin{code}[language=jailconf]
+thin {
+    host.hostname = "thin.lab";
+    path = "/jails/thin";
+    ip4.addr = "192.168.122.120";
+    interface = "vtnet0";
+    mount.devfs;
+    mount.fstab = "/etc/fstab.thin";
+}
+\end{code}
+
+Монтирование выполняет хост до запуска jail, поэтому
+\cmd{allow.mount} внутри не требуется. Внутри jail каталоги
+видны, но запись в них запрещена.
+
+\begin{warnbox}
+Не монтируйте в тонкий jail каталог \file{/etc} из базы,
+если планируете менять конфигурацию внутри. Все джейлы будут
+делить один набор файлов. Оставляйте \file{/etc} и \file{/var}
+собственными.
+\end{warnbox}
+
+\section{Что выбрать}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X X@{}}
+\toprule
+\textbf{Критерий} & \textbf{Клон ZFS} & \textbf{Тонкий jail} \\
+\midrule
+Место на диске & мало (CoW) & очень мало \\
+Независимость & полная & общая база \\
+Обновление базы & в каждом клоне отдельно & сразу во всех \\
+Снимки & да & только собственных каталогов \\
+Сложность & низкая & средняя \\
+\bottomrule
+\end{tabularx}
+\caption{Клоны ZFS и тонкие джейлы: компромиссы}
+\label{tab:thin-thick}
+\end{table}
+
+Для большинства задач достаточно клонов ZFS. Тонкие джейлы хороши,
+когда джейлов много и они должны быть абсолютно одинаковы, например
+в учебной аудитории или на ферме однотипных веб-серверов.
+
+\section{Снимки и откат}
+
+Снимок~--- самый быстрый способ зафиксировать состояние перед
+обновлением или экспериментом.
+
+\begin{shell}[language=bash]
+# zfs snapshot zroot/jails/www@before-nginx
+# zfs list -t snapshot -r zroot/jails/www
+# zfs rollback zroot/jails/www@before-nginx
+\end{shell}
+
+Разница между снимками показывает, что изменилось:
+
+\begin{shell}[language=bash]
+# zfs diff zroot/jails/www@before-nginx zroot/jails/www
+\end{shell}
+
+Если изменения нужно сохранить отдельно, создайте клон снимка:
+
+\begin{shell}[language=bash]
+# zfs clone zroot/jails/www@before-nginx zroot/jails/www-test
+\end{shell}
+
+\begin{tipbox}
+Перед обновлением пакетов внутри jail всегда делайте снимок.
+Если обновление сломает службу, откат займёт секунды, а не
+потребует переустановки.
+\end{tipbox}
+
+\section{Обновление базовой системы}
+
+Если джейлы созданы клонами, каждый обновляется независимо.
+Порядок действий:
+
+\begin{enumerate}
+  \item Сделать снимок.
+  \item Войти в jail через \cmd{jexec}.
+  \item Выполнить \cmd{freebsd-update fetch install}.
+  \item Перезапустить службы или сам jail.
+  \item Проверить работу приложения.
+\end{enumerate}
+
+Для тонких джейлов обновляется база:
+
+\begin{shell}[language=bash]
+# chroot /jails/base /usr/sbin/freebsd-update fetch install
+\end{shell}
+
+После обновления базы все тонкие джейлы увидят новые файлы.
+Это удобно, но требует осторожности: несовместимое обновление
+сразу затронет все экземпляры. Поэтому сначала обновите один
+тестовый jail.
+
+\section{Резервное копирование}
+
+Снимок~--- не резервная копия. Он лежит на том же диске и исчезнет
+вместе с пулом. Для настоящего бэкапа используйте отправку:
+
+\begin{shell}[language=bash]
+# zfs snapshot zroot/jails/www@backup-2026-11-27
+# zfs send zroot/jails/www@backup-2026-11-27 | \
+    ssh backup.example.org zfs receive backup/jails/www
+\end{shell}
+
+Для инкрементальных копий указывайте базовый снимок:
+
+\begin{shell}[language=bash]
+# zfs send -i @backup-2026-11-26 \
+    zroot/jails/www@backup-2026-11-27 | \
+    ssh backup.example.org zfs receive backup/jails/www
+\end{shell}
+
+Если ZFS нет, подойдёт \cmd{rsync} или \cmd{tar}, но тогда
+нужно останавливать службы или мириться с несогласованностью
+файлов.
+
+\section{Ограничения ресурсов}
+
+Jail можно ограничить по памяти, процессору и числу процессов.
+Во FreeBSD для этого используется \cmd{rctl} и \cmd{cpuset}.
+
+\begin{shell}[language=bash]
+# rctl -a jail:www:memoryuse:deny=1G
+# rctl -a jail:www:pcpu:deny=50
+# rctl -a jail:www:maxproc:deny=200
+# rctl -h jail:www
+# cpuset -l 0,1 -j www
+\end{shell}
+
+Правила \cmd{rctl} действуют, пока их не снимут или не перезагрузят
+систему. Чтобы сохранить их, добавьте строки в
+\file{/etc/rctl.conf}:
+
+\begin{code}[language=sh]
+jail:www:memoryuse:deny=1G
+jail:www:pcpu:deny=50
+jail:www:maxproc:deny=200
+\end{code}
+
+\begin{notebox}
+Лимит \cmd{pcpu=50} означает 50\% одного ядра, а не половину всех
+ядер. Для многоядерных систем это важно: сумма лимитов может
+превышать 100\%.
+\end{notebox}
+
+\begin{labbox}{Тонкий jail и снимок}
+\begin{enumerate}
+  \item Создайте базовый набор \cmd{zroot/jails/base}, установите
+        базовую систему и снимите снимок \cmd{@clean}.
+  \item Создайте два клона: \cmd{app1} и \cmd{app2}. Убедитесь,
+        что \cmd{zfs list} показывает малый объём.
+  \item В \cmd{app1} создайте файл \file{/root/marker} и проверьте,
+        что в \cmd{app2} его нет.
+  \item Снимите снимок \cmd{app1}, измените файл, выполните
+        \cmd{zfs rollback} и убедитесь, что файл вернулся
+        к прежнему состоянию.
+  \item Создайте тонкий jail с nullfs-монтированием \file{/usr}
+        из базы. Проверьте, что внутри нельзя создать файл
+        в \file{/usr/local}.
+  \item Настройте лимит памяти 512~МБ и проверьте его командой
+        \cmd{rctl -h jail:thin}.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Клоны ZFS экономят место за счёт copy-on-write и дают
+        каждому jail независимый набор данных.
+  \item Тонкие джейлы монтируют системные каталоги из общей базы
+        только для чтения.
+  \item Снимки удобны для отката, но не заменяют резервное
+        копирование.
+  \item Обновление базы тонких джейлов затрагивает все экземпляры
+        сразу~--- сначала тестируйте.
+  \item \cmd{rctl} и \cmd{cpuset} ограничивают ресурсы jail.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Почему клон ZFS занимает меньше места, чем полная копия?
+  \item Какие каталоги нельзя монтировать в тонкий jail из общей
+        базы и почему?
+  \item Чем снимок ZFS отличается от резервной копии?
+  \item Как ограничить память jail и где сохранить это правило?
+  \item Что произойдёт с тонкими джейлами после обновления базы?
+\end{selfcheck}

@@ -1,0 +1,334 @@
+\chapter{Знакомство с FreeBSD}
+
+\section{Почему для jails нужен FreeBSD}
+
+Jail~--- не отдельная программа, которую можно поставить на любую
+операционную систему. Это механизм ядра FreeBSD, доступный через
+утилиты базовой системы. Поэтому первая практическая часть книги
+посвящена минимальному знакомству с FreeBSD: без этого команды
+jail будут выглядеть магией.
+
+Хорошая новость: FreeBSD не требует переучиваться с Linux. Большая
+часть привычных понятий совпадает, а различия предсказуемы.
+
+\begin{description}[style=nextline]
+  \item[Единая система] Ядро, базовые утилиты и документация
+        поставляются вместе и версионируются как одно целое.
+        Пакеты сообщества ставятся отдельно через \cmd{pkg}.
+  \item[Пакеты и порты] \cmd{pkg} устанавливает готовые бинарные
+        пакеты; коллекция портов позволяет собрать программу
+        из исходников с нужными опциями.
+  \item[rc.d] Службы управляются скриптами в \file{/etc/rc.d}
+        и \file{/usr/local/etc/rc.d}, настройки~--- в \file{/etc/rc.conf}.
+  \item[ZFS] Основная файловая система для серверов. Снимки,
+        клоны, квоты и отправка на другой сервер~--- встроены.
+  \item[Один root] В базовой системе нет sudo по умолчанию;
+        его ставят отдельно или используют \cmd{su}.
+\end{description}
+
+\begin{notebox}
+FreeBSD и Linux~--- разные операционные системы с разными ядрами.
+Общие у них POSIX-интерфейсы и многие утилиты, но нельзя взять
+Linux-бинарник и ожидать, что он заработает во FreeBSD. Для этого
+есть слой совместимости Linuxulator, но это отдельная тема.
+\end{notebox}
+
+\section{Версии и жизненный цикл}
+
+У FreeBSD есть несколько веток:
+
+\begin{itemize}
+  \item \textbf{RELEASE}~--- стабильные выпуски, например 14.5.
+        Рекомендуются для серверов и учебного стенда.
+  \item \textbf{STABLE}~--- ветка разработки следующего релиза.
+        Подходит для тестирования, но не для начинающих.
+  \item \textbf{CURRENT}~--- текущая разработка. Не используйте
+        её без необходимости.
+\end{itemize}
+
+Проверить версию можно так:
+
+\begin{shell}[language=bash]
+$ freebsd-version -kru
+14.5-RELEASE
+14.5-RELEASE
+14.5-RELEASE
+\end{shell}
+
+Три строки означают версию ядра, работающего ядра и набора
+пользовательских программ. Обычно они совпадают.
+
+Для стенда выбирайте поддерживаемый выпуск ветки 14.x.
+Список выпусков и сроки поддержки приведены на странице
+\href{https://www.freebsd.org/security/}{FreeBSD Security Information}.
+В примерах ниже используется 14.5. Подставьте фактическую версию
+в имена скачанных файлов и снимков.
+
+\section{Установка в виртуальной машине}
+
+Для лабораторных работ удобнее всего поставить FreeBSD в KVM.
+С хоста Linux это можно сделать через \cmd{virt-install}; подробно
+эта команда разбирается в главе~\ref{ch:virt-install}, но базовый запуск выглядит так:
+
+\begin{shell}[language=bash]
+$ sudo virt-install \
+    --name fbsd14 \
+    --memory 4096 \
+    --vcpus 2 \
+    --disk size=24 \
+    --cdrom ~/iso/FreeBSD-14.5-RELEASE-amd64-disc1.iso \
+    --os-variant freebsd14.0 \
+    --network network=default \
+    --graphics vnc,listen=127.0.0.1 \
+    --noautoconsole
+\end{shell}
+
+Если \cmd{virt-install} ещё не установлен, подойдёт и обычный QEMU.
+Главное~--- дать машине не меньше 2~ГБ памяти и 20~ГБ диска.
+Установщик \cmd{bsdinstall} задаст несколько вопросов.
+
+\begin{enumerate}
+  \item \textbf{Раскладка клавиатуры.} Для русской раскладки можно
+        выбрать \enquote{Russian}, но в консоли удобнее оставить
+        английскую и переключаться средствами терминала.
+  \item \textbf{Имя хоста.} Например, \cmd{lab-fbsd}.
+  \item \textbf{Разметка диска.} Выберите \enquote{Auto (ZFS)}
+        и схему \enquote{GPT (BIOS+UEFI)}. Для учебного стенда
+        достаточно одного диска.
+  \item \textbf{Пароль root.} Задайте надёжный пароль. Не оставляйте
+        пустым.
+  \item \textbf{Сетевой интерфейс.} Оставьте DHCP: в NAT-сети
+        libvirt адрес выдаётся автоматически.
+  \item \textbf{Дополнительные пользователи.} Создайте пользователя
+        и добавьте его в группу \cmd{wheel}. Это позволит
+        пользоваться \cmd{su}.
+\end{enumerate}
+
+После перезагрузки войдите в систему. Если вы создали обычного
+пользователя, получите права root через \cmd{su}:
+
+\begin{shell}[language=bash]
+$ su -
+Password:
+#
+\end{shell}
+
+\begin{tipbox}
+Сразу после установки поставьте удобный редактор и \cmd{sudo}:
+
+\begin{shell}[language=bash]
+# pkg bootstrap -y
+# pkg install -y nano sudo
+# pw groupmod wheel -m student
+# visudo
+\end{shell}
+
+В файле \file{/usr/local/etc/sudoers} раскомментируйте строку
+\cmd{\%wheel ALL=(ALL:ALL) ALL}. После этого выходите из root
+и работайте через \cmd{sudo}.
+\end{tipbox}
+
+\section{Файловая система}
+
+Раскладка каталогов FreeBSD близка к Linux, но есть важные отличия.
+
+\begin{description}[style=nextline]
+  \item[/] Корень системы. Здесь находятся \file{/etc},
+        \file{/bin}, \file{/sbin}, \file{/usr}, \file{/var}.
+  \item[/usr/local] Всё, что установлено из пакетов: программы,
+        библиотеки, конфигурации. Это аналог \file{/usr}
+        в Linux-дистрибутивах.
+  \item[/usr/ports] Коллекция портов, если она установлена.
+  \item[/var/db] Базы данных пакетов и служб.
+  \item[/tmp] Временные файлы; часто монтируется как tmpfs.
+  \item[/dev] Устройства. В jail это отдельное, урезанное дерево.
+  \item[/jails] Не стандартный каталог, но удобное место для
+        корневых файловых систем jail. Мы будем его использовать.
+\end{description}
+
+Посмотреть, что и куда смонтировано:
+
+\begin{shell}[language=bash]
+$ mount
+$ df -h
+$ zfs list
+\end{shell}
+
+\section{Пакеты}
+
+Пакетный менеджер \cmd{pkg} работает с бинарными пакетами.
+Основные команды:
+
+\begin{shell}[language=bash]
+# pkg update
+# pkg search nginx
+# pkg install nginx
+# pkg info
+# pkg upgrade
+# pkg remove nginx
+# pkg clean
+\end{shell}
+
+Репозиторий бывает \enquote{quarterly} (обновления раз в квартал)
+и \enquote{latest} (самые свежие версии). Для сервера обычно
+предпочтителен quarterly: меньше сюрпризов. Настройка находится
+в \file{/etc/pkg/FreeBSD.conf} и переопределяется файлами
+в \file{/usr/local/etc/pkg/repos/}.
+
+\begin{warnbox}
+Не смешивайте установку из пакетов и из портов для одной и той же
+программы без понимания последствий. Пакетный менеджер не знает
+о файлах, установленных вручную, и может их перезаписать.
+\end{warnbox}
+
+\section{Службы и rc.conf}
+
+Во FreeBSD нет systemd. Службы~--- это shell-скрипты с единым
+интерфейсом: \cmd{start}, \cmd{stop}, \cmd{restart}, \cmd{status}.
+Включение службы выполняется добавлением переменной в
+\file{/etc/rc.conf}.
+
+\begin{shell}[language=bash]
+# sysrc sshd_enable="YES"
+# sysrc nginx_enable="YES"
+# service sshd start
+# service nginx status
+# service -e
+\end{shell}
+
+Команда \cmd{sysrc} аккуратно правит \file{/etc/rc.conf}, не
+ломая остальные строки. Это предпочтительный способ включения
+служб.
+
+Для собственных скриптов можно использовать каталог
+\file{/usr/local/etc/rc.d/}. Скрипт должен поддерживать как минимум
+\cmd{start} и \cmd{stop}, а переменная включения задаётся в
+\file{/etc/rc.conf}.
+
+\section{Сеть}
+
+Посмотреть интерфейсы и адреса:
+
+\begin{shell}[language=bash]
+$ ifconfig
+$ netstat -rn
+$ ping -c 3 1.1.1.1
+\end{shell}
+
+В KVM гость обычно видит интерфейс \cmd{vtnet0}. В VirtualBox
+это \cmd{em0}, в VMware~--- \cmd{vmx0}. Настроить статический
+адрес можно через \file{/etc/rc.conf}:
+
+\begin{shell}[language=bash]
+# sysrc ifconfig_vtnet0="inet 192.168.122.50/24"
+# sysrc defaultrouter="192.168.122.1"
+# service netif restart
+# service routing restart
+\end{shell}
+
+DNS-серверы задаются в \file{/etc/resolv.conf}. В jail этот файл
+нужно подготовить отдельно~--- об этом в главе~\ref{ch:first-jail}.
+
+\section{ZFS в минимальном объёме}
+
+ZFS~--- это одновременно менеджер томов и файловая система.
+Для работы с jail нам достаточно нескольких команд.
+
+\begin{shell}[language=bash]
+# zpool status
+# zfs list
+# zfs create zroot/jails
+# zfs set quota=10G zroot/jails
+# zfs snapshot zroot/jails@clean
+# zfs list -t snapshot
+# zfs rollback zroot/jails@clean
+\end{shell}
+
+\begin{description}[style=nextline]
+  \item[пул] Верхний уровень, объединяющий диски.
+        В учебной установке обычно называется \cmd{zroot}.
+  \item[набор данных] Аналог файловой системы внутри пула.
+        У каждого свои квоты, снимки и свойства.
+  \item[снимок] Зафиксированное состояние набора данных.
+        Занимает место только при изменениях.
+  \item[клон] Новый набор данных, созданный из снимка.
+        Изменения в клоне не затрагивают оригинал.
+\end{description}
+
+Именно клоны и снимки делают управление джейлами удобным: базовый
+набор данных обновляется один раз, а десятки джейлов создаются
+как клоны за секунды.
+
+\begin{tipbox}
+Перед экспериментами с jail снимите снимок корневого набора:
+
+\begin{shell}[language=bash]
+# zfs snapshot zroot@before-jails
+\end{shell}
+
+Откат вернёт систему к состоянию до эксперимента. Это быстрее
+и надёжнее, чем пытаться вручную отменить изменения.
+\end{tipbox}
+
+\begin{labbox}{Установка и первичная настройка FreeBSD}
+\begin{enumerate}
+  \item Установите FreeBSD 14.x в виртуальную машину с 2~ГБ памяти
+        и 24~ГБ диска, используя Auto (ZFS).
+  \item Создайте пользователя \cmd{student}, добавьте его в группу
+        \cmd{wheel}, установите \cmd{sudo} и \cmd{nano}.
+  \item Настройте доступ по SSH:
+
+\begin{shell}[language=bash]
+# sysrc sshd_enable="YES"
+# service sshd start
+# sockstat -4 -l | grep sshd
+\end{shell}
+
+  \item Проверьте сеть и обновления:
+
+\begin{shell}[language=bash]
+$ ping -c 3 freebsd.org
+# freebsd-update fetch
+# freebsd-update install
+\end{shell}
+
+  \item Создайте набор данных под будущие джейлы и снимок
+        чистого состояния:
+
+\begin{shell}[language=bash]
+# zfs create zroot/jails
+# zfs snapshot zroot@clean-install
+# zfs list
+\end{shell}
+\end{enumerate}
+
+Если SSH не подключается, проверьте, что служба слушает порт 22,
+а в NAT-сети libvirt проброшен порт или вы подключаетесь с самого
+хоста по адресу гостя.
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Jail~--- механизм FreeBSD, поэтому практика начинается
+        с установки и базовой настройки FreeBSD.
+  \item Пакеты ставятся через \cmd{pkg}, службы включаются через
+        \cmd{sysrc} и \file{/etc/rc.conf}.
+  \item ZFS даёт дешёвые снимки и клоны~--- основу удобного
+        управления джейлами.
+  \item Для учебного стенда достаточно виртуальной машины
+        с 2--4~ГБ памяти.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Чем \file{/usr/local} во FreeBSD отличается от \file{/usr}
+        в типичном Linux-дистрибутиве?
+  \item Как включить службу во FreeBSD, не редактируя
+        \file{/etc/rc.conf} вручную?
+  \item Зачем нужны снимки ZFS при работе с джейлами?
+  \item Какой интерфейс обычно видит гостевая FreeBSD в KVM
+        и почему?
+  \item Что произойдёт, если не добавить пользователя в группу
+        \cmd{wheel}?
+\end{selfcheck}

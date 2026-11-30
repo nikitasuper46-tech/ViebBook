@@ -1,0 +1,243 @@
+\chapter{Хранилища, снимки и клонирование LXC}
+
+\section{Как хранится контейнер}
+
+По умолчанию LXC использует каталог:
+
+\begin{shell}[language=bash]
+$ sudo ls -la /var/lib/lxc/web1/
+drwxr-xr-x 3 root root 4096 config
+drwxr-xr-x 3 root root 4096 rootfs
+\end{shell}
+
+\begin{description}[style=nextline]
+  \item[\file{config}] Параметры контейнера.
+  \item[\file{rootfs}] Корневая файловая система.
+\end{description}
+
+Это простой и понятный вариант, но у него есть ограничения:
+снимки делаются копированием, клонирование занимает место,
+а лимит диска задать сложно. Для серьёзной работы используют
+хранилища с поддержкой снимков.
+
+\section{Типы хранилищ}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X X@{}}
+\toprule
+\textbf{Тип} & \textbf{Преимущества} & \textbf{Ограничения} \\
+\midrule
+dir & простота, переносимость & нет снимков, медленное клонирование \\
+btrfs & снимки, клоны & нужен btrfs \\
+zfs & снимки, квоты, отправка & нужен ZFS \\
+lvm & блочные тома, снимки & фиксированный размер, сложнее \\
+overlay & экономия места & ограниченная поддержка снимков \\
+\bottomrule
+\end{tabularx}
+\caption{Хранилища LXC}
+\label{tab:lxc-storage}
+\end{table}
+
+Выбор задаётся при создании контейнера флагом \cmd{-B}.
+
+\subsection{ZFS}
+
+Создадим контейнер на наборе данных ZFS:
+
+\begin{shell}[language=bash]
+$ sudo zfs create zroot/lxc
+$ sudo lxc-create -n zweb -t download \
+    -B zfs --zfsroot=zroot/lxc -- \
+    -d debian -r bookworm -a amd64
+\end{shell}
+
+LXC создаст набор данных \cmd{zroot/lxc/zweb} и будет использовать
+его как корень. Снимки ZFS занимают место только на изменения.
+
+\subsection{LVM}
+
+Для LVM нужен volume group с свободным местом:
+
+\begin{shell}[language=bash]
+$ sudo vgs
+$ sudo lxc-create -n lweb -t download \
+    -B lvm --vgname=vg0 --fssize=10G -- \
+    -d debian -r bookworm -a amd64
+\end{shell}
+
+Контейнер получит логический том фиксированного размера.
+Снимки LVM требуют свободного места в группе томов.
+
+\subsection{btrfs}
+
+\begin{shell}[language=bash]
+$ sudo lxc-create -n bweb -t download \
+    -B btrfs --btrfsroot=/mnt/btrfs -- \
+    -d debian -r bookworm -a amd64
+\end{shell}
+
+btrfs даёт дешёвые снимки и клоны, если файловая система уже
+создана и смонтирована.
+
+\subsection{overlay}
+
+Overlay экономит место, объединяя общий нижний слой с
+записываемым верхним. Подходит для однотипных контейнеров,
+но снимки и обновление базы требуют понимания.
+
+\section{Снимки}
+
+Утилита \cmd{lxc-snapshot} работает с хранилищами, которые
+поддерживают снимки. Создадим и посмотрим:
+
+\begin{shell}[language=bash]
+$ sudo lxc-snapshot -n zweb -c "before upgrade"
+$ sudo lxc-snapshot -n zweb -l
+snap0 (/var/lib/lxc/zweb/snaps/snap0) 2026-11-27 10:15:00
+\end{shell}
+
+Откат и удаление:
+
+\begin{shell}[language=bash]
+$ sudo lxc-snapshot -n zweb -r snap0
+$ sudo lxc-snapshot -n zweb -d snap0
+\end{shell}
+
+\begin{warnbox}
+Перед откатом остановите контейнер. Откат уничтожит изменения,
+сделанные после снимка. Для баз данных сначала убедитесь,
+что данные согласованы.
+\end{warnbox}
+
+Если хранилище не поддерживает снимки, \cmd{lxc-snapshot}
+может отказаться работать или сделать полную копию. Проверьте
+вывод команды и тип хранилища.
+
+\section{Клонирование}
+
+\cmd{lxc-copy} создаёт копию контейнера, в том числе остановленного.
+
+\begin{shell}[language=bash]
+$ sudo lxc-copy -n zweb -N zweb-copy
+$ sudo lxc-ls -f
+\end{shell}
+
+Флаг \cmd{-s} создаёт клон на основе снимка, что быстрее и
+экономнее:
+
+\begin{shell}[language=bash]
+$ sudo lxc-copy -n zweb -N zweb-test -s
+\end{shell}
+
+\begin{notebox}
+После клонирования обязательно смените MAC-адрес и имя хоста.
+LXC обычно генерирует новый MAC, но имя хоста и конфигурация
+сети могут остаться прежними. Проверьте
+\file{/var/lib/lxc/zweb-copy/config} и \file{/etc/hostname}
+внутри.
+\end{notebox}
+
+\section{Монтирование каталогов}
+
+Иногда данные должны жить вне контейнера: база, логи, общая
+папка. Используйте bind mount в конфигурации:
+
+\begin{code}[language=sh]
+lxc.mount.entry = /srv/data srv/data none bind,create=dir 0 0
+\end{code}
+
+Первый путь~--- каталог на хосте, второй~--- путь внутри
+контейнера относительно \file{rootfs}. Опция \cmd{create=dir}
+создаст каталог, если его нет.
+
+\begin{warnbox}
+Не монтируйте в контейнер \file{/etc}, \file{/usr} или
+\file{/var/lib} с хоста: это почти гарантированно сломает
+систему. Для общих данных используйте отдельные каталоги
+вроде \file{/srv}.
+\end{warnbox}
+
+\section{Квоты}
+
+Для ZFS удобно задать квоту набора данных:
+
+\begin{shell}[language=bash]
+$ sudo zfs set quota=10G zroot/lxc/zweb
+$ sudo zfs get quota zroot/lxc/zweb
+\end{shell}
+
+Для LVM размер задаётся при создании и меняется через
+\cmd{lvextend}. Для dir-хранилища квоты зависят от файловой
+системы: ext4 с project quota, XFS с проектами, btrfs с qgroup.
+
+Проверить занятое место:
+
+\begin{shell}[language=bash]
+$ sudo du -sh /var/lib/lxc/zweb/rootfs
+$ sudo zfs list -r zroot/lxc
+\end{shell}
+
+\section{Резервное копирование}
+
+Простейший способ для остановленного контейнера:
+
+\begin{shell}[language=bash]
+$ sudo lxc-stop -n zweb
+$ sudo tar -czf /backup/zweb-$(date +%F).tar.gz \
+    -C /var/lib/lxc zweb
+\end{shell}
+
+Для ZFS быстрее и надёжнее отправить снимок:
+
+\begin{shell}[language=bash]
+$ sudo zfs snapshot zroot/lxc/zweb@backup
+$ sudo zfs send zroot/lxc/zweb@backup | \
+    ssh backup.example.org zfs receive backup/lxc/zweb
+\end{shell}
+
+\begin{tipbox}
+Проверяйте восстановление. Раз в месяц разверните копию
+на отдельном стенде и убедитесь, что контейнер запускается
+и службы работают.
+\end{tipbox}
+
+\begin{labbox}{Контейнер на ZFS со снимком}
+\begin{enumerate}
+  \item Создайте набор данных \cmd{zroot/lxc}.
+  \item Создайте контейнер \cmd{zweb} с \cmd{-B zfs}.
+  \item Установите nginx и создайте файл
+        \file{/var/www/html/index.html}.
+  \item Снимите снимок \cmd{lxc-snapshot -c "with nginx"}.
+  \item Измените файл и удалите nginx.
+  \item Остановите контейнер, откатитесь к снимку и проверьте,
+        что nginx вернулся.
+  \item Клонируйте контейнер через \cmd{lxc-copy -s}
+        и запустите клон. Смените имя хоста и MAC.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item По умолчанию LXC хранит контейнер в каталоге с
+        \file{config} и \file{rootfs}.
+  \item ZFS, btrfs и LVM дают снимки и эффективное клонирование.
+  \item \cmd{lxc-snapshot} создаёт, перечисляет, откатывает
+        и удаляет снимки.
+  \item \cmd{lxc-copy} клонирует контейнер; после клона
+        проверьте MAC и имя хоста.
+  \item Bind mount подключает внешние данные, но не системные
+        каталоги.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Где LXC хранит корневую файловую систему контейнера
+        по умолчанию?
+  \item Чем zfs-хранилище удобнее dir?
+  \item Зачем после клонирования менять MAC-адрес?
+  \item Что делает \cmd{lxc-snapshot -r snap0}?
+  \item Почему нельзя монтировать \file{/etc} хоста в контейнер?
+\end{selfcheck}

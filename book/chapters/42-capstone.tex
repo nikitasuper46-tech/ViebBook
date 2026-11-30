@@ -1,0 +1,315 @@
+\chapter{Сквозная практика: один сайт четырьмя способами}
+\label{ch:capstone}
+
+\section{Задача}
+
+Развернём один и тот же статический сайт четырьмя способами:
+в jail, в виртуальной машине KVM, в LXC-контейнере и в Docker. Цель~---
+не просто получить работающую страницу, а сравнить процесс,
+почувствовать разницу и научиться выбирать инструмент осознанно.
+
+Исходные файлы для всех четырёх вариантов находятся в
+\file{book/examples/site/}. Каждый сервер должен возвращать
+один и тот же \file{index.html}.
+
+{\codesetup
+\lstinputlisting[language=html]{examples/site/index.html}}
+
+\section{Общие требования}
+
+\begin{itemize}
+  \item рабочие окружения KVM, LXC и Docker на Linux. Имена
+        \cmd{site-vm}, \cmd{site-ct} и \cmd{site-docker}
+        должны быть свободны;
+  \item FreeBSD 14.x в виртуальной машине с настроенным jail
+        из главы~\ref{ch:first-jail};
+  \item свободные адреса в сетях \cmd{192.168.122.0/24}
+        и \cmd{10.0.3.0/24};
+  \item базовый набор \cmd{zroot/jails/base@14.5-clean}
+        из главы~\ref{ch:jail-storage};
+  \item Ubuntu 24.04 cloud image и \cmd{cloud-localds}
+        для варианта с KVM.
+\end{itemize}
+
+Проверьте адреса и доступность порта 8080:
+
+\begin{description}[style=nextline]
+  \item[Jail] \cmd{192.168.122.140}
+  \item[KVM] Адрес из \cmd{virsh domifaddr site-vm}
+  \item[LXC] Адрес из \cmd{lxc-info -n site-ct -iH}
+  \item[Docker] \cmd{127.0.0.1:8080}
+\end{description}
+
+\section{Способ 1: jail}
+
+Заранее скопируйте \file{index.html} на хост FreeBSD
+как \file{/tmp/index.html}. Создайте клон базового набора:
+
+\begin{shell}[language=bash]
+# zfs clone zroot/jails/base@14.5-clean zroot/jails/site
+# zfs set mountpoint=/jails/site zroot/jails/site
+# cp /etc/resolv.conf /jails/site/etc/resolv.conf
+\end{shell}
+
+Добавьте блок из \file{site.jail.conf} в \file{/etc/jail.conf}.
+Параметр \cmd{interface} поручает jail добавить адрес
+при запуске и убрать его при остановке.
+
+{\codesetup
+\lstinputlisting[language=jailconf]{examples/site/site.jail.conf}}
+
+Запустим и установим nginx:
+
+\begin{shell}[language=bash]
+# jail -c site
+# jexec site env ASSUME_ALWAYS_YES=yes pkg bootstrap
+# jexec site pkg install -y nginx
+# jexec site sysrc nginx_enable=YES
+# jexec site service nginx start
+\end{shell}
+
+Скопируем сайт с хоста прямо в файловую систему jail:
+
+\begin{shell}[language=bash]
+# cp /tmp/index.html /jails/site/usr/local/www/nginx/index.html
+\end{shell}
+
+Проверим:
+
+\begin{shell}[language=bash]
+# fetch -qo - http://192.168.122.140/ | head -5
+\end{shell}
+
+\begin{tipbox}
+В jail нет systemd, поэтому nginx включается через
+\cmd{sysrc nginx\_enable=YES} и запускается
+\cmd{service nginx start}. Не пытайтесь использовать
+\cmd{systemctl}.
+\end{tipbox}
+
+\section{Способ 2: виртуальная машина KVM}
+
+На Linux-хосте откройте каталог с файлами примера.
+Подставьте свой открытый SSH-ключ в \file{user-data}. В
+\cmd{write\_files} уже находится тот же \file{index.html}.
+Путь к скачанному cloud image подставьте вместо
+\file{./noble-server-cloudimg-amd64.img}.
+
+\begin{shell}[language=bash]
+$ cloud-localds seed-site.iso user-data meta-data
+$ sudo qemu-img convert -O qcow2 ./noble-server-cloudimg-amd64.img \
+    /var/lib/libvirt/images/site-vm.qcow2
+$ sudo install -m 0644 seed-site.iso /var/lib/libvirt/images/seed-site.iso
+$ sudo virt-install --name site-vm \
+    --memory 1024 --vcpus 1 \
+    --disk /var/lib/libvirt/images/site-vm.qcow2,bus=virtio \
+    --disk /var/lib/libvirt/images/seed-site.iso,device=cdrom \
+    --os-variant ubuntu24.04 --import \
+    --network network=default,model=virtio \
+    --graphics none --noautoconsole
+\end{shell}
+
+Узнайте адрес гостя. Если HTTP ещё недоступен, дождитесь
+завершения cloud-init в госте командой \cmd{cloud-init status --wait}.
+
+\begin{shell}[language=bash]
+$ sudo virsh domifaddr site-vm
+$ curl http://192.168.122.x/
+\end{shell}
+
+В отличие от jail, здесь сайт находится внутри полноценной
+операционной системы с собственным ядром. Мы не копировали файл
+в чужую файловую систему с хоста, а описали желаемое состояние
+через cloud-init.
+
+\section{Способ 3: LXC}
+
+Создадим контейнер Debian:
+
+\begin{shell}[language=bash]
+$ sudo lxc-create -n site-ct -t download -- \
+    -d debian -r bookworm -a amd64
+$ sudo lxc-start -n site-ct -d
+$ sudo lxc-attach -n site-ct
+\end{shell}
+
+Внутри:
+
+\begin{shell}[language=bash]
+# apt update
+# apt install -y nginx
+# systemctl enable --now nginx
+# exit
+\end{shell}
+
+Перенесите файл из каталога с примерами. Подставьте адрес
+контейнера, который вернула команда \cmd{lxc-info}.
+
+\begin{shell}[language=bash]
+$ sudo lxc-attach -n site-ct -- tee /var/www/html/index.html < index.html > /dev/null
+$ sudo lxc-info -n site-ct -iH
+$ curl http://10.0.3.60/
+\end{shell}
+
+\section{Способ 4: Docker}
+
+В каталоге с примерами уже есть Dockerfile:
+
+{\codesetup
+\lstinputlisting[language=dockerfile]{examples/site/Dockerfile}}
+
+Соберите образ и запустите контейнер:
+
+\begin{shell}[language=bash]
+$ docker build -t site:1.0 .
+$ docker run -d --name site-docker -p 127.0.0.1:8080:80 site:1.0
+$ curl http://127.0.0.1:8080/
+\end{shell}
+
+В отличие от предыдущих способов, здесь нет ни установки пакетов
+внутри гостя, ни ручного копирования файла в чужую файловую
+систему. Результат сборки~--- неизменяемый образ, который можно
+отправить в реестр и запустить на другой машине.
+
+Файл \file{compose.yaml} в том же каталоге описывает
+аналогичный запуск через \cmd{docker compose up -d --build}.
+Выберите один вариант запуска: оба используют порт 8080.
+
+\section{Сравнение}
+
+Заполните таблицу по результатам своих измерений.
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}l X X X X@{}}
+\toprule
+\textbf{Критерий} & \textbf{Jail} & \textbf{KVM} & \textbf{LXC} & \textbf{Docker} \\
+\midrule
+Время создания & & & & \\
+Время запуска & & & & \\
+Память в покое & & & & \\
+Размер на диске & & & & \\
+Сложность настройки & & & & \\
+Изоляция & & & & \\
+Снимок и откат & & & & \\
+Обновление приложения & & & & \\
+\bottomrule
+\end{tabularx}
+\caption{Таблица для самостоятельных измерений}
+\label{tab:four-way-lab}
+\end{table}
+
+Для каждого способа скачайте страницу на Linux-хосте
+из того же каталога и сравните её с исходником. Подставьте
+фактический адрес. При равенстве файлов \cmd{cmp} завершится
+с кодом 0 без вывода.
+
+\begin{shell}[language=bash]
+$ curl -fsS http://127.0.0.1:8080/ -o actual.html
+$ cmp index.html actual.html
+\end{shell}
+
+Для измерения заранее установите nginx и загрузите образы.
+Измеряйте время от команды запуска окружения до первого
+HTTP 200. Сделайте три прогона и запишите медиану.
+Для jail внутри FreeBSD-ВМ укажите, входил ли её старт в замер.
+Отдельно запишите прирост памяти от jail в госте и расход
+всей FreeBSD-ВМ на хосте.
+
+Ориентировочные наблюдения:
+
+\begin{itemize}
+  \item на время готовности влияют загрузка гостевой ОС, состояние
+        кэша образов и инициализация службы;
+  \item память KVM включает затраты гостевой ОС;
+  \item KVM даёт самую сильную границу, но и больше слоёв
+        для отладки;
+  \item в jail и LXC обновление приложения~--- это работа
+        внутри общей системы; в KVM~--- работа внутри
+        отдельной ОС; в Docker~--- пересборка образа;
+  \item в jail, KVM и LXC для отката можно использовать снимок;
+        для этого сайта в Docker достаточно предыдущего образа.
+\end{itemize}
+
+\section{Очистка стенда}
+
+Удаляйте только ресурсы, созданные для этой работы.
+\begin{itemize}
+  \item Jail: остановите \cmd{jail -r site}, удалите
+        блок \cmd{site} из \file{/etc/jail.conf}. Удалите
+        учебные снимки клона и затем клон \cmd{zroot/jails/site}
+        через \cmd{zfs destroy}.
+  \item KVM: завершите работу гостя через \cmd{virsh shutdown site-vm},
+        дождитесь остановки, удалите определение через
+        \cmd{virsh undefine site-vm}, затем удалите созданные
+        \file{site-vm.qcow2} и \file{seed-site.iso}. Если
+        создавали снимки, сначала удалите их согласно
+        главе~\ref{ch:virt-snapshots}.
+  \item LXC: выполните \cmd{lxc-stop -n site-ct}, затем
+        \cmd{lxc-destroy -n site-ct} с правами, с которыми
+        создавался контейнер.
+  \item Docker: для ручного запуска выполните
+        \cmd{docker rm -f site-docker}. Для Compose выполните
+        \cmd{docker compose down} из каталога с примером.
+        После проверки отката удалите свои учебные теги.
+\end{itemize}
+
+\section{Что дальше}
+
+Полученный стенд~--- минимальный. Настоящий сервис требует
+ещё как минимум:
+
+\begin{itemize}
+  \item DNS и TLS-сертификаты;
+  \item резервное копирование и проверку восстановления;
+  \item мониторинг и журналирование;
+  \item обновление безопасности;
+  \item ограничение ресурсов и защиту от перегрузки;
+  \item документирование конфигурации.
+\end{itemize}
+
+\begin{labbox}{Сквозная лабораторная}
+\begin{enumerate}
+  \item Разверните сайт всеми четырьмя способами по инструкциям
+        главы.
+  \item Убедитесь, что все четыре страницы отдают одинаковый
+        HTML.
+  \item Сделайте снимки jail, ВМ и LXC, если настроенное
+        хранилище их поддерживает. Для Docker сохраните тег
+        исходного образа.
+  \item Измените страницу и восстановите её из снимка или
+        запустите предыдущий образ Docker. Повторите \cmd{cmp}.
+  \item Заполните сравнительную таблицу.
+  \item Напишите короткий вывод: какой способ вы выбрали бы
+        для учебного проекта, для публичного сайта и для
+        недоверенного кода. Обоснуйте.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Один и тот же сервис можно развернуть в jail, KVM, LXC
+        и Docker с сопоставимым результатом.
+  \item Различаются не приложения, а способ доставки файлов,
+        сеть, изоляция и эксплуатация.
+  \item Jail, LXC и Docker экономят ресурсы, KVM даёт отдельное
+        ядро и большую универсальность.
+  \item Измерения важнее общих рекомендаций: цифры на вашем
+        стенде могут отличаться.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Почему в jail нельзя использовать \cmd{systemctl}?
+  \item Чем доставка файла в jail отличается от доставки
+        через cloud-init?
+  \item Какой способ даёт самую сильную изоляцию и какой~---
+        самую высокую плотность?
+  \item Почему Docker-образ удобнее ручного копирования файлов
+        в файловую систему гостя?
+  \item Что нужно добавить к учебному стенду перед публикацией
+        в интернет?
+  \item Как бы вы автоматизировали повторение этой лабораторной?
+\end{selfcheck}

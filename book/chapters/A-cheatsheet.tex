@@ -1,0 +1,294 @@
+\chapter{Шпаргалка команд}
+\label{ch:cheatsheet}
+
+\section{FreeBSD}
+
+\begin{shell}[language=bash]
+# freebsd-version -kru
+# pkg update && pkg upgrade
+# pkg search nginx
+# pkg install nginx
+# sysrc sshd_enable="YES"
+# service sshd start
+# service -e
+# zpool status
+# zfs list
+# zfs create zroot/jails
+# zfs snapshot zroot@clean
+# zfs rollback zroot@clean
+# ifconfig
+# netstat -rn
+# sockstat -4 -l
+\end{shell}
+
+\section{Jails}
+
+\begin{shell}[language=bash]
+# sysrc jail_enable="YES"
+# sysrc jail_list="www"
+# service jail start www
+# service jail stop www
+# jail -c -f /etc/jail.conf www
+# jls
+# jls -v
+# jexec www sh
+# jexec www service nginx status
+# ifconfig vtnet0 alias 192.168.122.100/24
+# rctl -a jail:www:memoryuse:deny=1G
+# rctl -h jail:www
+# cpuset -l 0,1 -j www
+\end{shell}
+
+Типовой блок \file{/etc/jail.conf}:
+
+\begin{code}[language=jailconf]
+exec.start = "/bin/sh /etc/rc";
+exec.stop  = "/bin/sh /etc/rc.shutdown";
+exec.clean;
+mount.devfs;
+
+www {
+    host.hostname = "www.lab";
+    path = "/jails/www";
+    ip4.addr = "192.168.122.100";
+    interface = "vtnet0";
+    devfs_ruleset = 4;
+}
+\end{code}
+
+\section{bhyve и vm-bhyve}
+
+\begin{shell}[language=bash]
+# kldload vmm
+# kldload if_tap
+# sysrc kld_list+="vmm if_tap"
+# ifconfig tap0 create
+# ifconfig bridge0 create
+# ifconfig bridge0 addm vtnet0 addm tap0 up
+# pkg install -y vm-bhyve
+# sysrc vm_enable="YES"
+# sysrc vm_dir="zfs:zroot/vm"
+# vm init
+# vm switch create public
+# vm switch add public vtnet0
+# vm iso https://example.org/debian.iso
+# vm install -f debian12 debian.iso
+# vm list
+# vm console debian12
+# vm start debian12
+# vm stop debian12
+# vm destroy debian12
+\end{shell}
+
+\section{QEMU без libvirt}
+
+\begin{shell}[language=bash]
+$ qemu-img create -f qcow2 disk.qcow2 20G
+$ qemu-img info disk.qcow2
+$ qemu-img convert -O qcow2 disk.raw disk.qcow2
+$ qemu-img resize disk.qcow2 +5G
+$ qemu-img snapshot -c clean disk.qcow2
+$ qemu-img snapshot -a clean disk.qcow2
+$ qemu-system-x86_64 -enable-kvm -machine q35 -cpu host \
+    -m 2048 -smp 2 \
+    -drive file=disk.qcow2,if=virtio,format=qcow2 \
+    -cdrom install.iso -boot d \
+    -netdev user,id=n0,hostfwd=tcp::2222-:22 \
+    -device virtio-net-pci,netdev=n0 \
+    -display none -vnc 127.0.0.1:1 \
+    -monitor stdio
+\end{shell}
+
+Монитор: \cmd{info status}, \cmd{info block}, \cmd{info network},
+\cmd{savevm name}, \cmd{loadvm name}, \cmd{quit}.
+
+\section{libvirt и virsh}
+
+\begin{shell}[language=bash]
+$ virsh list --all
+$ virsh dominfo demo
+$ virsh start demo
+$ virsh shutdown demo
+$ virsh destroy demo
+$ virsh reboot demo
+$ virsh suspend demo
+$ virsh resume demo
+$ virsh autostart demo
+$ virsh edit demo
+$ virsh dumpxml demo
+$ virsh define demo.xml
+$ virsh undefine demo --remove-all-storage
+$ virsh console demo
+$ virsh vncdisplay demo
+$ virsh domblklist demo
+$ virsh domiflist demo
+$ virsh domifaddr demo
+$ virsh save demo /backup/demo.save
+$ virsh restore /backup/demo.save
+\end{shell}
+
+Снимки:
+
+\begin{shell}[language=bash]
+$ virsh snapshot-create-as demo snap1 "comment"
+$ virsh snapshot-list demo
+$ virsh snapshot-revert demo snap1
+$ virsh snapshot-delete demo snap1
+\end{shell}
+
+Сети и пулы:
+
+\begin{shell}[language=bash]
+$ virsh net-list --all
+$ virsh net-dumpxml default
+$ virsh net-start default
+$ virsh net-autostart default
+$ virsh net-define labnet.xml
+$ virsh pool-list --all
+$ virsh pool-define-as data dir --target /var/lib/libvirt/images/data
+$ virsh pool-build data
+$ virsh pool-start data
+$ virsh vol-create-as data disk1.qcow2 20G --format qcow2
+$ virsh vol-list data
+\end{shell}
+
+\section{virt-install}
+
+\begin{shell}[language=bash]
+$ virt-install --name debian12 \
+    --memory 2048 --vcpus 2 --disk size=20 \
+    --cdrom debian.iso --os-variant debian12 \
+    --network network=default,model=virtio \
+    --graphics vnc,listen=127.0.0.1 --noautoconsole
+
+$ virt-install --name imported --memory 2048 --vcpus 2 \
+    --disk disk.qcow2,bus=virtio --os-variant debian12 \
+    --import --network network=default --graphics none
+
+$ virt-clone --original demo --name demo-copy --auto-clone
+\end{shell}
+
+\section{LXC}
+
+\begin{shell}[language=bash]
+$ sudo apt install -y lxc lxc-templates uidmap
+$ lxc-checkconfig
+$ ls /usr/share/lxc/templates/
+$ lxc-create -t download -- --list
+$ sudo lxc-create -n web1 -t download -- \
+    -d debian -r bookworm -a amd64
+$ sudo lxc-ls -f
+$ sudo lxc-info -n web1
+$ sudo lxc-start -n web1 -d
+$ sudo lxc-attach -n web1
+$ sudo lxc-console -n web1
+$ sudo lxc-stop -n web1
+$ sudo lxc-destroy -n web1
+\end{shell}
+
+Снимки и клоны:
+
+\begin{shell}[language=bash]
+$ sudo lxc-snapshot -n web1 -c "before upgrade"
+$ sudo lxc-snapshot -n web1 -l
+$ sudo lxc-snapshot -n web1 -r snap0
+$ sudo lxc-snapshot -n web1 -d snap0
+$ sudo lxc-copy -n web1 -N web2
+$ sudo lxc-copy -n web1 -N web2 -s
+\end{shell}
+
+\section{LXD и Incus}
+
+\begin{shell}[language=bash]
+$ sudo snap install lxd
+$ sudo lxd init --auto
+$ lxc list
+$ lxc launch images:debian/bookworm web1
+$ lxc exec web1 -- bash
+$ lxc file push index.html web1/var/www/html/index.html
+$ lxc config set web1 limits.memory 512MB
+$ lxc config set web1 limits.cpu 1
+$ lxc snapshot web1 snap0
+$ lxc restore web1 snap0
+$ lxc copy web1 web2
+$ lxc stop web1
+$ lxc delete web1
+\end{shell}
+
+Incus использует те же команды с заменой \cmd{lxc} на
+\cmd{incus} и \cmd{lxd} на \cmd{incus}.
+
+\section{Docker}
+
+\begin{shell}[language=bash]
+$ docker version
+$ docker info
+$ docker pull nginx:alpine
+$ docker images
+$ docker build -t app:1.0 .
+$ docker run -d --name web -p 8080:80 nginx:alpine
+$ docker ps -a
+$ docker logs -f web
+$ docker exec -it web sh
+$ docker inspect -f '{{.State.Status}}' web
+$ docker stats --no-stream
+$ docker stop web
+$ docker rm web
+$ docker rmi app:1.0
+$ docker system df
+$ docker system prune
+\end{shell}
+
+Тома и сети:
+
+\begin{shell}[language=bash]
+$ docker volume create appdata
+$ docker volume ls
+$ docker run -v appdata:/data nginx:alpine
+$ docker run -v /srv/site:/usr/share/nginx/html:ro nginx:alpine
+$ docker network create backend
+$ docker network ls
+$ docker network inspect backend
+\end{shell}
+
+Compose:
+
+\begin{shell}[language=bash]
+$ docker compose up -d
+$ docker compose ps
+$ docker compose logs -f
+$ docker compose exec api sh
+$ docker compose down
+$ docker compose down -v
+\end{shell}
+
+Реестр:
+
+\begin{shell}[language=bash]
+$ docker login
+$ docker tag app:1.0 user/app:1.0
+$ docker push user/app:1.0
+$ docker pull user/app:1.0
+$ docker buildx build --platform linux/amd64,linux/arm64 -t user/app:1.0 --push .
+\end{shell}
+
+\section{Диагностика}
+
+\begin{shell}[language=bash]
+$ dmesg -T | tail -30
+$ journalctl -xe --no-pager
+$ systemctl --failed
+$ ss -lntp
+$ ip addr
+$ ip route
+$ df -h
+$ df -i
+$ free -h
+$ tcpdump -i any -n port 80
+$ sudo tail -50 /var/log/libvirt/qemu/demo.log
+$ sudo lxc-start -F -n web1 -l TRACE -o /tmp/lxc.log
+$ lxc info web1 --show-log
+$ docker inspect web
+$ docker events --since 30m
+$ docker system df -v
+\end{shell}

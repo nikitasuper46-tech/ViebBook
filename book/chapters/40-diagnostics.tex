@@ -1,0 +1,556 @@
+\chapter{Диагностика и отладка}
+\label{ch:diagnostics}
+
+Диагностика в любой технологии изоляции идёт по одному маршруту:
+понять симптом, определить слой, посмотреть журналы и проверить
+гипотезу. Меняются только команды~--- у Docker это \cmd{docker ps}
+и \cmd{docker inspect}, у libvirt~--- \cmd{virsh}, у jail~---
+\cmd{jls} и \cmd{jexec}. В главе собраны приёмы для всех четырёх
+стеков и общие правила, которые экономят время.
+
+\section{Методика}
+
+Хорошая диагностика начинается не с команды, а с вопроса.
+
+\begin{enumerate}
+  \item \textbf{Что именно не работает?} Страница не открывается,
+        контейнер не стартует, диск не виден, SSH не подключается.
+  \item \textbf{Где граница?} Хост, гипервизор, гость, сеть,
+        хранилище, приложение.
+  \item \textbf{Что менялось?} Обновление, новый файрвол, смена
+        адреса, перезагрузка.
+  \item \textbf{Что говорят журналы?} Сначала журналы уровня,
+        который ближе всего к симптому.
+  \item \textbf{Можно ли воспроизвести?} Если да, упростите
+        сценарий до минимального.
+\end{enumerate}
+
+\begin{tipbox}
+Не меняйте несколько параметров одновременно. Одна гипотеза~---
+одно изменение~--- одна проверка. Иначе вы не узнаете, что
+помогло, а что сломало ещё больше.
+\end{tipbox}
+
+\section{Общие инструменты}
+
+\begin{shell}[language=bash]
+$ dmesg -T | tail -30
+$ journalctl -xe --no-pager
+$ systemctl --failed
+$ ss -lntp
+$ ip addr
+$ ip route
+$ df -h
+$ free -h
+$ top
+\end{shell}
+
+Полезные утилиты, которые стоит поставить заранее:
+
+\begin{itemize}
+  \item \cmd{tcpdump}~--- анализ трафика;
+  \item \cmd{strace}~--- системные вызовы процесса;
+  \item \cmd{lsof}~--- открытые файлы и сокеты;
+  \item \cmd{htop} и \cmd{iotop}~--- нагрузка;
+  \item \cmd{mtr} и \cmd{dig}~--- сеть и DNS.
+\end{itemize}
+
+\section{Docker}
+
+\subsection{С чего начать}
+
+\begin{enumerate}
+  \item \cmd{docker ps -a}~--- какие контейнеры есть, в каком они
+        состоянии и с каким кодом выхода.
+  \item \cmd{docker logs <контейнер>}~--- что писало приложение.
+  \item \cmd{docker inspect <контейнер>}~--- как он сконфигурирован:
+        команда, переменные, монтирования, сеть, лимиты.
+  \item Проверка изнутри: \cmd{docker exec} или временный отладочный
+        контейнер.
+  \item Проверка хоста: диск, память, порты, журнал демона.
+\end{enumerate}
+
+\subsection{Инспекция контейнера}
+
+Команда \cmd{docker inspect} возвращает большой JSON. Полезно сразу
+извлекать нужные поля через \flag{--format}.
+
+\begin{code}[language=bash]
+$ docker inspect --format '{{.State.Status}}' web
+running
+$ docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' web
+137 true
+$ docker inspect --format '{{json .Config.Env}}' web
+["PATH=/usr/local/sbin:...","NGINX_VERSION=1.27.3"]
+$ docker inspect --format '{{json .Mounts}}' web
+$ docker inspect --format '{{json .NetworkSettings.Networks}}' web
+$ docker inspect --format '{{.HostConfig.Memory}}' web
+536870912
+$ docker inspect --format '{{json .Config.Labels}}' web
+\end{code}
+
+\begin{tipbox}
+Сохраните полезные шаблоны в алиасы:
+\cmd{docker inspect -f '\{\{.State.Status\}\} \{\{.State.ExitCode\}\}'}.
+Это быстрее, чем читать весь JSON глазами.
+\end{tipbox}
+
+\subsection{Логи и события}
+
+\begin{code}[language=bash]
+$ docker logs --tail 200 web
+$ docker logs --since 15m --until 5m web
+$ docker logs -t web
+$ docker events --since 30m
+$ docker events --filter type=container --filter event=die
+\end{code}
+
+Если контейнер не пишет в stdout, логи придётся искать иначе: внутри
+контейнера (\cmd{docker exec}) или в привязанном каталоге на хосте.
+
+\begin{code}[language=bash]
+$ docker exec web tail -n 50 /var/log/nginx/error.log
+$ sudo journalctl -u docker --since "1 hour ago"
+\end{code}
+
+\begin{notebox}
+Журнал демона (\cmd{journalctl -u docker}) показывает проблемы самого
+Docker: ошибки драйвера хранения, сети, запуска контейнеров. Журнал
+контейнера (\cmd{docker logs})~--- проблемы приложения. Не путайте их.
+\end{notebox}
+
+\subsection{Ресурсы}
+
+\begin{code}[language=bash]
+$ docker stats --no-stream
+$ docker stats web db
+$ docker top web
+$ docker system df
+$ docker system df -v
+\end{code}
+
+\begin{code}[language=bash]
+$ docker stats --no-stream \
+    --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}'
+NAME   CPU %   MEM USAGE / LIMIT
+web    0.12%   3.4MiB / 512MiB
+db     0.40%   42MiB / 1GiB
+\end{code}
+
+Если \cmd{docker stats} показывает потребление близко к лимиту,
+а приложение падает с кодом 137, вероятна нехватка памяти. Проверьте
+флаг \cmd{OOMKilled} и журнал ядра:
+
+\begin{code}[language=bash]
+$ docker inspect -f '{{.State.OOMKilled}}' web
+true
+$ sudo journalctl -k | grep -i -E 'oom|killed process' | tail
+\end{code}
+
+\subsection{Отладка изнутри}
+
+\begin{code}[language=bash]
+$ docker exec -it web sh
+$ docker exec -u root web sh
+$ docker exec -w /app web ls -la
+$ docker exec web env | sort
+$ docker exec web ps aux
+$ docker exec web cat /etc/os-release
+\end{code}
+
+Если в образе нет оболочки и утилит (distroless, scratch), есть
+несколько путей.
+
+\textbf{Отладочный контейнер в тех же сетях и томах:}
+
+\begin{code}[language=bash]
+$ docker run --rm -it \
+    --network container:web \
+    --pid container:web \
+    nicolaka/netshoot
+\end{code}
+
+Флаг \flag{--network container:web} подключает отладочный контейнер
+к сетевому пространству имён \cmd{web}, а \flag{--pid container:web}
+позволяет видеть его процессы.
+
+\textbf{Команда \cmd{docker debug}} доступна в Docker Desktop
+и некоторых подписках: она подключает к контейнеру набор отладочных
+инструментов, не меняя образ.
+
+\textbf{Пространства имён хоста:} крайняя мера, требует root.
+
+\begin{code}[language=bash]
+$ PID=$(docker inspect -f '{{.State.Pid}}' web)
+$ sudo nsenter -t "$PID" -m -u -n -i sh
+\end{code}
+
+\begin{warnbox}
+Команды с \flag{--privileged}, \flag{--pid=host} и \cmd{nsenter}
+дают почти полный доступ к хосту. Используйте их только на своей
+машине и никогда~--- в автоматических скриптах на общих серверах.
+\end{warnbox}
+
+\subsection{Типичные проблемы}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+\textbf{Симптом} & \textbf{Причина} & \textbf{Что делать} \\
+\midrule
+exit 127 & команда не найдена & проверить \cmd{CMD}/\cmd{ENTRYPOINT},
+\cmd{PATH}, наличие оболочки \\
+exit 126 & нет прав на исполнение & \cmd{chmod +x}, проверить
+архитектуру и shebang \\
+exit 137 & \cmd{SIGKILL}, часто OOM & увеличить \cmd{--memory},
+искать утечку, смотреть \cmd{OOMKilled} \\
+exit 143 & \cmd{SIGTERM} & нормальная остановка; проверить,
+кто послал сигнал \\
+контейнер сразу завершается & главный процесс ушёл в фон & запускать
+на переднем плане, проверить логи \\
+\cmd{port is already allocated} & порт занят & \cmd{ss -ltnp},
+сменить порт \\
+\cmd{permission denied} на томе & несовпадение UID/GID & выровнять
+владельца, \cmd{chown} в init-контейнере \\
+\cmd{no space left on device} & диск заполнен & \cmd{docker system df},
+prune, перенести \cmd{data-root} \\
+имя не разрешается & разные сети или default bridge & общая
+пользовательская сеть \\
+\cmd{exec format error} & неверная архитектура & мультиарх-образ
+или \flag{--platform} \\
+\cmd{connection refused} & сервис слушает \cmd{127.0.0.1} & слушать
+\cmd{0.0.0.0} \\
+\cmd{TLS handshake timeout} & проблемы с реестром или прокси & проверить
+DNS, прокси, сертификаты \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\textbf{Контейнер перезапускается по кругу.} Политика \cmd{always}
+или \cmd{unless-stopped} маскирует падение: контейнер поднимается
+снова и снова. Временно отключите перезапуск:
+
+\begin{code}[language=bash]
+$ docker ps -a --filter name=api
+$ docker inspect -f '{{.RestartCount}}' api
+$ docker logs --tail 50 api
+$ docker update --restart no api
+\end{code}
+
+Добейтесь успешного запуска вручную и только потом возвращайте
+политику.
+
+\textbf{Диск заполнен.}
+
+\begin{code}[language=bash]
+$ df -h /var/lib/docker
+$ sudo du -sh /var/lib/docker/* | sort -h | tail
+$ docker system df -v
+$ docker builder prune
+$ docker image prune
+$ docker container prune
+\end{code}
+
+\begin{warnbox}
+\cmd{docker system prune -a --volumes} удаляет все неиспользуемые
+образы, контейнеры, сети и тома. Это необратимая операция. Сначала
+посмотрите \cmd{docker system df -v} и убедитесь, что среди томов
+нет баз и резервных копий.
+\end{warnbox}
+
+\subsection{Наблюдаемость}
+
+Для production недостаточно \cmd{docker stats}. Используйте:
+
+\begin{itemize}
+  \item \textbf{healthcheck}~--- базовый сигнал живости сервиса;
+  \item \textbf{cAdvisor}~--- метрики контейнеров в формате Prometheus;
+  \item \textbf{node\_exporter}~--- метрики хоста;
+  \item \textbf{централизованные логи}~--- Loki, Elasticsearch,
+        облачные сервисы;
+  \item \textbf{трейсинг}~--- OpenTelemetry для распределённых
+        запросов.
+\end{itemize}
+
+\begin{code}[language=composeyaml]
+services:
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+\end{code}
+
+\begin{notebox}
+\cmd{cadvisor} требует доступа к каталогам хоста и обычно запускается
+с правами, близкими к root. На shared-хостах это нужно согласовывать
+с политикой безопасности.
+\end{notebox}
+
+\section{BSD Jails}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X@{}}
+\toprule
+\textbf{Симптом} & \textbf{Что проверить} \\
+\midrule
+\cmd{jls} пуст & \cmd{jail\_enable}, \cmd{jail\_list},
+синтаксис \file{/etc/jail.conf}, вывод \cmd{jail -c} \\
+Нет сети & алиас на интерфейсе, \cmd{ip4.addr},
+\file{resolv.conf} внутри \\
+\cmd{pkg} не работает & \file{/dev/null}, DNS, дата,
+\cmd{pkg bootstrap} \\
+Служба не стартует & devfs, права, \cmd{jexec ... service ...} \\
+Занят адрес & \cmd{ifconfig}, \cmd{sockstat}, другой jail \\
+Нет доступа к диску & \cmd{mount.fstab}, nullfs, права \\
+\bottomrule
+\end{tabularx}
+\caption{Диагностика jails}
+\label{tab:troubleshoot-jail}
+\end{table}
+
+Проверка конфигурации без запуска и журнал консоли:
+
+\begin{shell}[language=bash]
+# jail -c -f /etc/jail.conf www
+# tail -50 /var/log/jail_www_console.log
+\end{shell}
+
+\section{KVM и libvirt}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X@{}}
+\toprule
+\textbf{Симптом} & \textbf{Что проверить} \\
+\midrule
+\cmd{/dev/kvm} нет & модуль KVM, BIOS/UEFI, вложенная
+виртуализация \\
+Домен не стартует & \file{/var/log/libvirt/qemu/<name>.log},
+права на диск, XML \\
+Нет сети & \cmd{virsh net-list}, DHCP, \cmd{domifaddr},
+мост \\
+Нет консоли & последовательный порт в госте,
+\cmd{console=ttyS0} \\
+Медленно & virtio, \cmd{-cpu host}, кэш диска, нагрузка \\
+Ошибка прав & пользователь \cmd{libvirt-qemu}, AppArmor,
+SELinux \\
+\bottomrule
+\end{tabularx}
+\caption{Диагностика KVM и libvirt}
+\label{tab:troubleshoot-kvm}
+\end{table}
+
+Типичная последовательность:
+
+\begin{shell}[language=bash]
+$ virsh list --all
+$ virsh domstate demo
+$ virsh domblklist demo
+$ virsh domiflist demo
+$ sudo tail -50 /var/log/libvirt/qemu/demo.log
+$ sudo journalctl -u libvirtd --no-pager | tail -50
+\end{shell}
+
+\section{LXC и LXD}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X@{}}
+\toprule
+\textbf{Симптом} & \textbf{Что проверить} \\
+\midrule
+Контейнер не стартует & \cmd{lxc-start -F -n name},
+\cmd{lxc-checkconfig}, AppArmor, cgroup \\
+Нет сети & \cmd{lxc-net}, \cmd{lxcbr0}, конфигурация
+\cmd{lxc.net.*} \\
+Нет DNS & \file{/etc/resolv.conf} внутри, dnsmasq \\
+Непривилегированный не создаётся & \file{subuid},
+\file{subgid}, \cmd{newuidmap}, \file{lxc-usernet} \\
+Лимиты не применяются & cgroup v2, ключи \cmd{lxc.cgroup2.*} \\
+Нет места & \cmd{df -h}, \cmd{zfs list}, квота \\
+\bottomrule
+\end{tabularx}
+\caption{Диагностика LXC и LXD}
+\label{tab:troubleshoot-lxc}
+\end{table}
+
+Запуск с подробным журналом и просмотр журнала LXD:
+
+\begin{shell}[language=bash]
+$ sudo lxc-start -F -n web1 -l TRACE -o /tmp/lxc-web1.log
+$ lxc info web1 --show-log
+$ sudo journalctl -u snap.lxd.daemon --no-pager | tail -50
+\end{shell}
+
+\section{Сеть: пошаговая проверка}
+
+Сетевые проблемы удобно проверять снизу вверх.
+
+\begin{enumerate}
+  \item \textbf{Интерфейс.} \cmd{ip addr}~--- есть ли адрес,
+        поднят ли интерфейс.
+  \item \textbf{Маршрут.} \cmd{ip route}~--- есть ли шлюз
+        по умолчанию.
+  \item \textbf{Локальная связность.} \cmd{ping <шлюз>}.
+  \item \textbf{Внешняя связность.} \cmd{ping 1.1.1.1}.
+  \item \textbf{DNS.} \cmd{getent hosts example.com},
+        \cmd{dig example.com}.
+  \item \textbf{Порт.} \cmd{ss -lntp}, \cmd{nc -zv host 80}.
+  \item \textbf{Файрвол.} \cmd{iptables -L -n -v},
+        \cmd{nft list ruleset}, \cmd{pfctl -sr}.
+  \item \textbf{Трафик.} \cmd{tcpdump -i any -n port 80}.
+\end{enumerate}
+
+\begin{tipbox}
+Если ping по IP работает, а по имени нет~--- это DNS.
+Если не работает ни то ни другое~--- маршрут или файрвол.
+Если порт открыт локально, но недоступен снаружи~---
+NAT, проброс или файрвол.
+\end{tipbox}
+
+\section{Загрузка гостя}
+
+Если виртуальная машина не загружается:
+
+\begin{itemize}
+  \item проверьте порядок загрузки (\cmd{--boot}, слоты
+        bhyve, \cmd{<boot dev=...>});
+  \item убедитесь, что диск не пуст и не повреждён;
+  \item попробуйте загрузиться с ISO и посмотреть разделы;
+  \item для UEFI проверьте прошивку и наличие EFI-раздела;
+  \item для Windows убедитесь, что установлены virtio-драйверы.
+\end{itemize}
+
+Если контейнер не стартует:
+
+\begin{itemize}
+  \item проверьте \file{config} на синтаксические ошибки;
+  \item посмотрите \cmd{lxc-start -F -l TRACE};
+  \item проверьте AppArmor и cgroup;
+  \item убедитесь, что \file{rootfs} не повреждён;
+  \item для непривилегированного контейнера~---
+        \file{subuid}/\file{subgid}.
+\end{itemize}
+
+\section{Диск и права}
+
+\begin{shell}[language=bash]
+$ df -h
+$ df -i
+$ du -sh /var/lib/lxc/* 2>/dev/null | sort -h | tail
+$ sudo lsof +L1 | head
+$ ls -lZ /var/lib/libvirt/images/
+\end{shell}
+
+Команда \cmd{df -i} показывает исчерпание inode~--- редкую,
+но неприятную причину \enquote{нет места}, когда место на диске
+формально есть.
+
+Проблемы прав чаще всего связаны с:
+
+\begin{itemize}
+  \item QEMU работает от \cmd{libvirt-qemu}, а файл принадлежит
+        другому пользователю;
+  \item AppArmor запрещает доступ к каталогу;
+  \item SELinux требует метку \cmd{virt\_image\_t};
+  \item контейнер непривилегированный, а каталог принадлежит
+        root.
+\end{itemize}
+
+\section{Производительность}
+
+\begin{itemize}
+  \item высокая нагрузка CPU~--- \cmd{top}, \cmd{pidstat},
+        проверьте, не эмулируется ли устройство;
+  \item медленный диск~--- \cmd{iotop}, \cmd{iostat},
+        проверьте кэш и формат образа;
+  \item нехватка памяти~--- \cmd{free}, OOM-killer
+        в \cmd{dmesg};
+  \item сеть~--- \cmd{iftop}, \cmd{ss}, \cmd{tcpdump};
+  \item внутри гостя~--- те же инструменты, что на обычной
+        машине.
+\end{itemize}
+
+\begin{warnbox}
+Не лечите нехватку памяти отключением swap и лимитов.
+Сначала выясните, что именно потребляет память. OOM-killer
+в контейнере может убить не то приложение, которое вы
+ожидаете.
+\end{warnbox}
+
+\section{Аварийное восстановление}
+
+Держите под рукой:
+
+\begin{itemize}
+  \item снимок или резервную копию перед изменениями;
+  \item доступ к консоли виртуальной машины или физического
+        хоста;
+  \item копию конфигураций (\file{jail.conf}, XML, \file{config},
+        Dockerfile и compose-файлы);
+  \item пароль root или ключ, который точно работает.
+\end{itemize}
+
+\begin{labbox}{Разбор четырёх поломок}
+Смоделируйте и почините четыре ситуации.
+
+\begin{enumerate}
+  \item \textbf{Jail без сети.} Уберите алиас адреса
+        с интерфейса хоста. Найдите проблему по журналу
+        и восстановите адрес.
+  \item \textbf{Контейнер LXC не стартует.} Внесите ошибку
+        в \file{/var/lib/lxc/<name>/config}. Запустите
+        с \cmd{-F -l TRACE}, найдите строку и исправьте.
+  \item \textbf{Домен не видит диск.} Измените права
+        на образ или путь в XML. Найдите причину
+        в \file{/var/log/libvirt/qemu/<name>.log} и
+        восстановите доступ.
+  \item \textbf{Docker-контейнер падает с кодом 137.}
+        Запустите его с малым лимитом памяти, найдите
+        \cmd{OOMKilled} и подберите достаточный лимит.
+\end{enumerate}
+
+Для каждой поломки запишите: симптом, гипотезу, проверку,
+исправление и вывод на будущее.
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Диагностика идёт от симптома к слою, а не от случайной
+        команды.
+  \item У Docker первичные команды~--- \cmd{ps}, \cmd{logs}
+        и \cmd{inspect}; код 137 и \cmd{OOMKilled} указывают
+        на память.
+  \item Журналы гипервизора и контейнерного движка~---
+        первые источники информации.
+  \item Сеть проверяется снизу вверх: интерфейс, маршрут,
+        IP, DNS, порт, файрвол.
+  \item Права и метки безопасности~--- частая причина
+        \enquote{загадочных} отказов.
+  \item Снимки и конфигурации должны быть под рукой до
+        инцидента.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item С чего начинать диагностику, если контейнер не
+        запускается?
+  \item Как узнать, был ли Docker-контейнер убит из-за
+        нехватки памяти?
+  \item Почему ping по IP работает, а по имени~--- нет?
+  \item Где искать журнал конкретного домена libvirt?
+  \item Что означает \cmd{df -i} и зачем он нужен?
+  \item Как отладить контейнер из distroless-образа без оболочки?
+  \item Какие три вещи нужно иметь до начала эксперимента?
+\end{selfcheck}

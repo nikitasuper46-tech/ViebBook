@@ -1,0 +1,274 @@
+\chapter{Настройка и безопасность LXC}
+\label{ch:lxc-config}
+
+\section{Где лежит конфигурация}
+
+Каждый контейнер LXC имеет файл конфигурации:
+
+\begin{shell}[language=bash]
+$ ls /var/lib/lxc/web1/
+config  rootfs  ...
+$ sudo cat /var/lib/lxc/web1/config
+\end{shell}
+
+Общие настройки для новых контейнеров находятся в
+\file{/etc/lxc/default.conf} и \file{/etc/lxc/common.conf}.
+Их стоит прочитать: именно оттуда берутся значения по умолчанию
+для сети, AppArmor и точек монтирования.
+
+Формат простой: \cmd{ключ = значение}. Комментарии начинаются
+с \cmd{\#}. Один контейнер может включать другой файл:
+
+\begin{code}[language=sh]
+lxc.include = /etc/lxc/default.conf
+\end{code}
+
+\section{Базовые параметры}
+
+\begin{code}[language=sh]
+lxc.uts.name = web1
+lxc.arch = amd64
+lxc.rootfs.path = dir:/var/lib/lxc/web1/rootfs
+
+lxc.net.0.type = veth
+lxc.net.0.link = lxcbr0
+lxc.net.0.flags = up
+lxc.net.0.hwaddr = 00:16:3e:aa:bb:cc
+
+lxc.mount.auto = proc:mixed sys:ro cgroup:mixed
+lxc.apparmor.profile = generated
+\end{code}
+
+\begin{description}[style=nextline]
+  \item[\texttt{lxc.uts.name}] Имя хоста внутри контейнера.
+  \item[\texttt{lxc.arch}] Архитектура.
+  \item[\texttt{lxc.rootfs.path}] Корневая файловая система.
+        Префикс \cmd{dir:} означает обычный каталог.
+  \item[\texttt{lxc.net.0.*}] Параметры первого сетевого
+        интерфейса.
+  \item[\texttt{lxc.mount.auto}] Автоматические монтирования
+        \file{/proc}, \file{/sys} и cgroup.
+  \item[\texttt{lxc.apparmor.profile}] Профиль AppArmor.
+        \cmd{generated} означает сгенерированный LXC профиль.
+\end{description}
+
+\section{Ограничения ресурсов}
+
+На современных системах с cgroup v2 используются ключи
+\cmd{lxc.cgroup2.*}:
+
+\begin{code}[language=sh]
+lxc.cgroup2.memory.max = 512M
+lxc.cgroup2.memory.swap.max = 0
+lxc.cgroup2.cpu.max = 50000 100000
+lxc.cgroup2.pids.max = 200
+lxc.cgroup2.io.max = "8:0 rbps=10485760"
+\end{code}
+
+Разберём значения:
+
+\begin{itemize}
+  \item \cmd{memory.max = 512M}~--- жёсткий лимит памяти;
+  \item \cmd{memory.swap.max = 0}~--- запрет swap для контейнера;
+  \item \cmd{cpu.max = 50000 100000}~--- 50\% одного ядра
+        (50~мс на каждые 100~мс);
+  \item \cmd{pids.max = 200}~--- не более 200 процессов
+        и потоков;
+  \item \cmd{io.max}~--- ограничение дискового ввода-вывода.
+\end{itemize}
+
+Проверить лимиты можно через \cmd{lxc-cgroup}:
+
+\begin{shell}[language=bash]
+$ sudo lxc-cgroup -n web1 memory.max
+536870912
+$ sudo lxc-cgroup -n web1 cpu.max
+50000 100000
+\end{shell}
+
+\begin{notebox}
+В старых системах с cgroup v1 ключи выглядели иначе:
+\cmd{lxc.cgroup.memory.limit\_in\_bytes}. Если ключ
+\cmd{lxc.cgroup2.*} не действует, проверьте версию cgroup:
+\cmd{stat -fc \%T /sys/fs/cgroup}.
+\end{notebox}
+
+\section{Capabilities}
+
+Контейнерный root не должен иметь все возможности ядра.
+Опасные capabilities лучше убрать:
+
+\begin{code}[language=sh]
+lxc.cap.drop = sys_module sys_rawio sys_admin mac_admin
+\end{code}
+
+\begin{description}[style=nextline]
+  \item[\texttt{sys\_module}] Загрузка и выгрузка модулей ядра.
+  \item[\texttt{sys\_rawio}] Прямой доступ к портам и памяти
+        устройств.
+  \item[\texttt{sys\_admin}] Монтирование, настройка сети,
+        множество административных операций.
+  \item[\texttt{mac\_admin}] Управление метками SELinux.
+\end{description}
+
+Иногда приложению нужна конкретная возможность. Вместо
+возврата всех прав оставьте только необходимые через
+\cmd{lxc.cap.keep}. Помните: \cmd{sys\_admin} внутри контейнера
+резко повышает риск побега.
+
+\section{seccomp и AppArmor}
+
+\textbf{seccomp} ограничивает системные вызовы. LXC умеет
+применять профиль:
+
+\begin{code}[language=sh]
+lxc.seccomp.profile = /var/lib/lxc/web1/seccomp.profile
+\end{code}
+
+Профиль~--- текстовый файл со списком разрешённых или запрещённых
+вызовов. Составлять его вручную сложно; часто достаточно
+профиля по умолчанию, который LXC применяет, если он собран
+с поддержкой seccomp.
+
+\textbf{AppArmor} ограничивает доступ к файлам и операциям.
+Стандартный профиль \cmd{lxc-container-default} запрещает
+многое из того, что контейнеру не нужно. Не отключайте его
+без причины.
+
+\begin{warnbox}
+Строка \cmd{lxc.apparmor.profile = unconfined} полностью снимает
+мандатный контроль. Она допустима только для отладки на
+изолированном стенде. В production это недопустимо.
+\end{warnbox}
+
+\section{Непривилегированные контейнеры}
+
+Привилегированный контейнер запускается от root, и UID внутри
+совпадают с UID хоста. Если злоумышленник вырвется из контейнера,
+он получит права root на хосте.
+
+Непривилегированный контейнер отображает UID внутри в
+подчинённый диапазон. Root внутри~--- это, например, UID
+\cmd{100000} снаружи, у которого нет прав на файлы хоста.
+
+Настройка на хосте:
+
+\begin{shell}[language=bash]
+$ grep student /etc/subuid /etc/subgid
+student:100000:65536
+student:100000:65536
+\end{shell}
+
+Если строк нет, добавьте:
+
+\begin{shell}[language=bash]
+$ sudo usermod --add-subuids 100000-165535 \
+    --add-subgids 100000-165535 student
+\end{shell}
+
+Создайте конфигурацию пользователя
+\file{~/.config/lxc/default.conf}:
+
+\begin{code}[language=sh]
+lxc.include = /etc/lxc/default.conf
+lxc.idmap = u 0 100000 65536
+lxc.idmap = g 0 100000 65536
+\end{code}
+
+Разрешим пользователю создавать сетевые интерфейсы:
+
+\begin{shell}[language=bash]
+$ echo 'student veth lxcbr0 10' | \
+    sudo tee -a /etc/lxc/lxc-usernet
+\end{shell}
+
+Теперь контейнер создаётся без \cmd{sudo}:
+
+\begin{shell}[language=bash]
+$ lxc-create -n user1 -t download -- -d alpine -r 3.20 -a amd64
+$ lxc-start -n user1 -d
+$ lxc-attach -n user1
+\end{shell}
+
+\begin{notebox}
+Для непривилегированных контейнеров нужны утилиты
+\cmd{newuidmap} и \cmd{newgidmap} из пакета \cmd{uidmap}.
+Без них LXC не сможет настроить отображение UID.
+\end{notebox}
+
+\section{Проверка изоляции}
+
+Посмотрите, как выглядит процесс контейнера на хосте:
+
+\begin{shell}[language=bash]
+$ ps -eo user,pid,cmd | grep nginx
+100000   12345 nginx: worker process
+\end{shell}
+
+UID \cmd{100000}~--- это root контейнера, отображённый наружу.
+Он не может читать файлы, принадлежащие настоящему root хоста.
+
+Проверить пространства имён можно так:
+
+\begin{shell}[language=bash]
+$ sudo ls -l /proc/$(sudo lxc-info -n user1 -pH)/ns/
+\end{shell}
+
+Вы увидите отдельные \cmd{mnt}, \cmd{pid}, \cmd{net}, \cmd{user}
+и другие пространства имён.
+
+\section{Хуки}
+
+Хуки позволяют выполнять команды на разных этапах жизненного
+цикла:
+
+\begin{code}[language=sh]
+lxc.hook.pre-start = /usr/local/bin/lxc-pre-start.sh
+lxc.hook.post-stop = /usr/local/bin/lxc-post-stop.sh
+lxc.hook.mount = /usr/local/bin/lxc-mount.sh
+\end{code}
+
+Типичные задачи: создать каталог, настроить маршрут, сделать
+снимок, отправить уведомление. Хуки выполняются на хосте
+от root, поэтому требуют особой аккуратности.
+
+\begin{labbox}{Непривилегированный контейнер с лимитами}
+\begin{enumerate}
+  \item Проверьте \file{/etc/subuid} и \file{/etc/subgid},
+        при необходимости добавьте диапазон.
+  \item Создайте \file{~/.config/lxc/default.conf} с idmap.
+  \item Разрешите пользователю сеть через \file{lxc-usernet}.
+  \item Создайте контейнер от своего пользователя без sudo.
+  \item Запустите его и проверьте \cmd{ps -eo user,pid,cmd}
+        на хосте: процессы должны принадлежать UID
+        из подчинённого диапазона.
+  \item Добавьте лимиты памяти и CPU, перезапустите контейнер
+        и проверьте значения через \cmd{lxc-cgroup}.
+  \item Попробуйте внутри контейнера \cmd{mount -t tmpfs ...}.
+        Объясните результат.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Конфигурация контейнера~--- простой файл ключ-значение
+        в \file{/var/lib/lxc/<имя>/config}.
+  \item cgroup v2 задаёт лимиты через \cmd{lxc.cgroup2.*}.
+  \item Capabilities, seccomp и AppArmor уменьшают поверхность
+        атаки; не отключайте их без причины.
+  \item Непривилегированные контейнеры отображают UID в
+        подчинённый диапазон и безопаснее привилегированных.
+  \item Хуки выполняются от root на хосте и требуют
+        осторожности.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Где находится конфигурация контейнера LXC?
+  \item Что означает \cmd{cpu.max = 50000 100000}?
+  \item Зачем убирать capability \cmd{sys\_admin}?
+  \item Чем непривилегированный контейнер лучше привилегированного?
+  \item Какие файлы нужно настроить для непривилегированных
+        контейнеров?
+\end{selfcheck}

@@ -1,0 +1,317 @@
+\chapter{Мультиархитектура и цепочка поставки}
+\label{ch:supply-chain}
+
+\section{Почему одной архитектуры мало}
+
+Образ, собранный на \cmd{amd64}, не запустится на \cmd{arm64}
+без эмуляции. Это заметно, когда ноутбук разработчика на
+Apple Silicon, CI на x86, а серверы на ARM. Единый тег,
+который работает везде, избавляет от путаницы.
+
+\begin{defbox}[title={Определение: мультиархитектурный образ}]
+\textbf{Мультиархитектурный образ} содержит OCI-индекс или Docker
+manifest list со ссылками на манифесты отдельных платформ.
+На индекс может указывать тег в реестре. При скачивании клиент
+выбирает вариант под нужную ОС и архитектуру.
+\end{defbox}
+
+\section{Манифест-список}
+
+Посмотреть, что скрывается за тегом, можно так:
+
+\begin{shell}[language=bash]
+$ docker manifest inspect nginx:alpine | head -40
+$ docker buildx imagetools inspect nginx:alpine
+\end{shell}
+
+Вывод содержит несколько платформ:
+
+\begin{code}[language=sh]
+Manifests:
+  Platform: linux/amd64
+  Platform: linux/arm64
+  Platform: linux/arm/v7
+  Platform: linux/386
+\end{code}
+
+Если в индексе нет выбранной платформы, загрузка может завершиться
+ошибкой \cmd{no matching manifest}. Ошибка \cmd{exec format error}
+возникает при выполнении несовместимого бинарника. Явный выбор
+чужой платформы требует подходящей эмуляции для запуска.
+Записи \cmd{unknown/unknown} могут содержать аттестации BuildKit.
+Их не учитывают при подсчёте запускаемых платформ.
+
+\section{Сборка под несколько архитектур}
+
+\subsection{Подготовка}
+
+\begin{shell}[language=bash]
+$ docker buildx create --name multi --use --driver docker-container
+$ docker buildx inspect --bootstrap
+$ docker buildx ls
+\end{shell}
+
+Драйвер \cmd{docker-container} запускает BuildKit в контейнере
+и умеет собирать под чужие архитектуры через QEMU.
+
+\begin{notebox}
+Если этап \cmd{RUN} выполняет ARM-бинарник на x86,
+ему нужна эмуляция. Проверьте заявленные платформы через
+\cmd{docker buildx inspect --bootstrap}. Для регулярных сборок
+можно использовать нативные узлы или кросс-компиляцию.
+\end{notebox}
+
+\subsection{Команда}
+
+\begin{shell}[language=bash]
+$ docker buildx build \
+    --platform linux/amd64,linux/arm64 \
+    -t ghcr.io/acme/api:1.0 \
+    --push .
+\end{shell}
+
+Флаг \cmd{--push} публикует индекс в реестр для проверки и
+подписи. Драйвер \cmd{docker-container} не загружает результат
+в локальное хранилище автоматически. Хранилище Docker на базе
+containerd поддерживает мультиплатформенные образы. Классическое
+хранилище Docker Engine сохраняет образы одной платформы.
+См. \href{https://docs.docker.com/build/building/multi-platform/}
+{документацию Docker о мультиплатформенной сборке}.
+
+Проверка опубликованного индекса:
+
+\begin{shell}[language=bash]
+$ docker buildx imagetools inspect ghcr.io/acme/api:1.0
+\end{shell}
+
+\subsection{Параметры сборки под архитектуру}
+
+В Dockerfile можно учитывать архитектуру:
+
+\begin{code}[language=dockerfile]
+# syntax=docker/dockerfile:1
+FROM --platform=$BUILDPLATFORM golang:1.23 AS build
+ARG TARGETOS TARGETARCH
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -o /out/app ./cmd/app
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/app /app
+ENTRYPOINT ["/app"]
+\end{code}
+
+\begin{description}[style=nextline]
+  \item[\texttt{BUILDPLATFORM}] Архитектура, на которой идёт
+        сборка.
+  \item[\texttt{TARGETOS}, \texttt{TARGETARCH}] Целевая
+        платформа.
+  \item[\texttt{FROM --platform}] Позволяет выполнять сборку
+        нативной и не эмулировать компилятор.
+\end{description}
+
+В этом примере компилятор Go работает на платформе builder,
+а в финальный образ попадает бинарник для целевой платформы.
+
+\section{Тег и digest индекса}
+
+Тег помогает найти релиз. Digest однозначно определяет содержимое
+индекса или манифеста. В мультиплатформенной поставке фиксируйте
+digest индекса, чтобы клиенты могли выбрать свою платформу.
+Digest отдельного манифеста фиксирует вариант для одной платформы.
+Схемы именования тегов разобраны в главе~\ref{ch:docker-registry}.
+
+\section{Цепочка поставки}
+
+Цепочка поставки~--- это путь от исходного кода до запущенного
+контейнера. На каждом шаге можно вмешаться, поэтому каждый шаг
+нужно контролировать.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize,
+  every node/.style={align=center},
+  flow/.style={draw=accent!55!black, fill=accent!7, rounded corners=2pt,
+    minimum width=2.3cm, minimum height=0.9cm, inner sep=3pt},
+  check/.style={draw=good!60!black, fill=good!7, rounded corners=2pt,
+    minimum width=2.3cm, minimum height=0.9cm, inner sep=3pt},
+  arr/.style={-Latex, thick, accent!70},
+]
+  \node[flow] (src) at (0,0) {исходный\\код};
+  \node[flow, right=5mm of src] (rev) {ревью};
+  \node[flow, right=5mm of rev] (build) {сборка\\в CI};
+  \node[check, right=5mm of build] (scan) {скан\\и SBOM};
+
+  \node[check, below=9mm of scan] (sign) {подпись};
+  \node[flow, left=5mm of sign] (verify) {проверка\\при запуске};
+  \node[flow, left=5mm of verify] (run) {запуск};
+
+  \draw[arr] (src) -- (rev);
+  \draw[arr] (rev) -- (build);
+  \draw[arr] (build) -- (scan);
+  \draw[arr] (scan) -- (sign);
+  \draw[arr] (sign) -- (verify);
+  \draw[arr] (verify) -- (run);
+\end{tikzpicture}
+\caption{Этапы цепочки поставки контейнерного образа}
+\label{fig:supply-chain}
+\end{figure}
+
+\section{Подпись и проверка}
+
+Подпись Cosign связывает digest образа с идентичностью
+подписанта. Сведения о том, как был собран образ,
+проверяют отдельно по provenance. Учебный workflow из
+главы~\ref{ch:docker-cicd} подписывает опубликованный индекс
+по digest с помощью GitHub Actions OIDC. Разрешение
+\cmd{id-token: write} даёт шагу подписи доступ к OIDC-токену.
+
+Для проверки возьмите из сводки запуска полную ссылку по digest.
+Подставьте в \cmd{REPO} владельца и имя своего репозитория на GitHub,
+сохранив исходный регистр. Если пакет в GHCR закрыт, сначала
+войдите в реестр с правом чтения.
+
+\begin{shell}[language=bash]
+$ REF='ghcr.io/owner/repo@sha256:REPLACE_WITH_DIGEST'
+$ REPO='Owner/Repo'
+$ WORKFLOW='publish-image.yml'
+$ ID="https://github.com/$REPO/.github/workflows/$WORKFLOW@refs/heads/main"
+$ cosign verify \
+    --certificate-identity "$ID" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    "$REF"
+\end{shell}
+
+При успехе Cosign возвращает данные проверенной подписи и код
+завершения 0. Замените имя workflow в ожидаемой идентичности:
+проверка того же digest должна завершиться ошибкой. Развёртывайте
+по ссылке, которую проверили. Формат идентичности описан в
+\href{https://docs.sigstore.dev/quickstart/quickstart-ci/}
+{документации Sigstore}.
+
+\section{SBOM и происхождение}
+
+\begin{itemize}
+  \item \textbf{SBOM} (Software Bill of Materials)~--- список
+        компонентов образа: пакеты, версии, лицензии.
+        Форматы SPDX и CycloneDX.
+  \item \textbf{Provenance}~--- описание того, как образ
+        собран: репозиторий, коммит, стадии, аргументы.
+  \item \textbf{Attestation}~--- утверждение о конкретном артефакте.
+        BuildKit прикрепляет SBOM и provenance к индексу как
+        аттестации. Подлинность данных проверяется через
+        подпись или другую доверенную связь с артефактом.
+\end{itemize}
+
+\begin{shell}[language=bash]
+$ docker buildx imagetools inspect "$REF" \
+    --format '{{json .SBOM}}' > sbom.json
+$ docker buildx imagetools inspect "$REF" \
+    --format '{{json .Provenance}}' > provenance.json
+\end{shell}
+
+SBOM помогает быстро ответить на вопрос \enquote{используем
+ли мы уязвимую библиотеку}, не пересобирая и не запуская
+образ.
+
+\section{Сканирование}
+
+Проверяйте варианты, которые действительно пойдут в эксплуатацию:
+пакеты и результаты сканирования могут различаться между платформами.
+В этом примере Trivy завершает проверку ненулевым кодом при
+уязвимостях с уровнем HIGH или CRITICAL.
+
+\begin{shell}[language=bash]
+$ trivy image --platform linux/amd64 --severity HIGH,CRITICAL --exit-code 1 "$REF"
+$ trivy image --platform linux/arm64 --severity HIGH,CRITICAL --exit-code 1 "$REF"
+\end{shell}
+
+Отчёт зависит от состояния базы уязвимостей на момент проверки.
+Планируйте повторное сканирование уже опубликованных образов
+и обновляйте базовые образы при появлении исправлений.
+
+\section{Политики}
+
+Разумный минимум для команды:
+
+\begin{enumerate}
+  \item Разрешены только образы из доверенных реестров.
+  \item Запрещены \cmd{latest} и образы без digest
+        в production-манифестах.
+  \item Образы с критическими уязвимостями не проходят
+        в production без исключения и срока исправления.
+  \item Подпись обязательна для production.
+  \item Базовые образы обновляются не реже раза в месяц.
+\end{enumerate}
+
+\section{Собственная база}
+
+Для внутренних команд удобно поддерживать собственные базовые
+образы: с нужными сертификатами, часовым поясом, настройками
+и минимальным набором пакетов.
+
+\begin{code}[language=dockerfile]
+FROM debian:12-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates tzdata curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd -g 10001 app \
+ && useradd -u 10001 -g app -m app
+
+ENV TZ=Europe/Moscow LANG=C.UTF-8
+USER 10001:10001
+\end{code}
+
+Такой образ собирается по расписанию, сканируется и
+публикуется с тегом даты. Чтобы приложения получили обновления, пересоберите их образы
+с новой базой и проверьте результат перед развёртыванием.
+
+\begin{labbox}{Публикация и проверка образа сайта}
+Для работы нужны учебный репозиторий GitHub, доступ к его пакету
+в GHCR, Buildx и Cosign на машине, где выполняется проверка.
+\begin{enumerate}
+  \item Запустите workflow сайта из ветки \cmd{main}. Возьмите
+        ссылку по digest из сводки.
+  \item Проверьте индекс через \cmd{docker buildx imagetools inspect}.
+        В результате должны быть варианты \cmd{linux/amd64}
+        и \cmd{linux/arm64}.
+  \item Сохраните SBOM и provenance. Найдите компоненты и
+        сведения о сборке для целевой платформы.
+  \item Проверьте подпись для того же digest. Повторите проверку
+        с неверной идентичностью и зафиксируйте оба кода завершения.
+\end{enumerate}
+Когда пример больше не нужен, удалите учебный пакет или его версию
+в своём реестре.
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Мультиархитектурный тег указывает на манифест-список
+        и выбирается клиентом по платформе.
+  \item \cmd{docker buildx build --platform} собирает под
+        несколько архитектур. Флаг \cmd{--push} публикует индекс.
+  \item Переменные \cmd{TARGETOS} и \cmd{TARGETARCH} позволяют
+        собирать нативно под целевую платформу.
+  \item Цепочка поставки включает ревью, сборку, сканирование,
+        подпись и проверку при запуске.
+  \item SBOM и provenance отвечают на вопросы о составе
+        и происхождении образа.
+  \item Для production фиксируйте digest и проверяйте подпись.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Что такое манифест-список и зачем он нужен?
+  \item Какое локальное хранилище Docker поддерживает
+        мультиархитектурный образ?
+  \item Зачем в Dockerfile нужны \cmd{TARGETARCH} и
+        \cmd{BUILDPLATFORM}?
+  \item Чем SBOM отличается от provenance?
+  \item Почему проверка подписи без привязки к репозиторию
+        не даёт защиты?
+\end{selfcheck}

@@ -1,0 +1,309 @@
+\chapter{LXD и Incus}
+
+\section{Зачем ещё один слой}
+
+Классический LXC~--- это набор утилит и библиотека. Он не хранит
+образы, не имеет API и не умеет управлять кластером. LXD вырос
+из LXC и добавил:
+
+\begin{itemize}
+  \item демон с REST API;
+  \item репозитории готовых образов;
+  \item профили конфигурации;
+  \item проекты и квоты;
+  \item снимки и копирование;
+  \item кластеризацию;
+  \item единый клиент \cmd{lxc}.
+\end{itemize}
+
+Incus~--- форк LXD, появившийся в 2023 году. Команды и модель
+данных почти совпадают; отличается управление проектом
+и сообщество. Для обучения достаточно знать LXD, а при встрече
+с Incus вы увидите знакомые команды.
+
+\begin{defbox}[title={Определение: LXD}]
+\textbf{LXD}~--- менеджер системных контейнеров и виртуальных
+машин, работающий поверх LXC. Предоставляет демон, API, образы,
+профили, снимки и кластеризацию.
+\end{defbox}
+
+\begin{notebox}
+Не путайте команды. Классический LXC использует
+\cmd{lxc-create}, \cmd{lxc-start}, \cmd{lxc-attach}. LXD
+использует \cmd{lxc launch}, \cmd{lxc list}, \cmd{lxc exec}.
+Оба набора могут стоять на одной машине, но это разные
+инструменты.
+\end{notebox}
+
+\section{Установка и инициализация}
+
+В Ubuntu LXD традиционно ставят через snap:
+
+\begin{shell}[language=bash]
+$ sudo snap install lxd
+$ sudo lxd init --auto
+$ lxc list
+\end{shell}
+
+Команда \cmd{lxd init --auto} создаёт хранилище по умолчанию,
+сеть \cmd{lxdbr0} с NAT и DHCP, а также профиль \cmd{default}.
+Для более тонкой настройки запустите \cmd{lxd init} без флага
+и ответьте на вопросы.
+
+Проверим сеть и хранилище:
+
+\begin{shell}[language=bash]
+$ lxc network list
+$ lxc storage list
+$ lxc profile list
+\end{shell}
+
+\section{Первый контейнер}
+
+\begin{shell}[language=bash]
+$ lxc launch images:debian/bookworm web1
+Creating web1
+Starting web1
+$ lxc list
++------+---------+----------------------+------+-----------+
+| NAME |  STATE  |         IPV4         | IPV6 |   TYPE    |
++------+---------+----------------------+------+-----------+
+| web1 | RUNNING | 10.10.10.25 (eth0)   |      | CONTAINER |
++------+---------+----------------------+------+-----------+
+\end{shell}
+
+Войти внутрь:
+
+\begin{shell}[language=bash]
+$ lxc exec web1 -- bash
+root@web1:~#
+\end{shell}
+
+Основные команды:
+
+\begin{description}[style=nextline]
+  \item[\cmd{lxc launch}] Создать и запустить контейнер из образа.
+  \item[\cmd{lxc list}] Список контейнеров и машин.
+  \item[\cmd{lxc exec}] Выполнить команду внутри.
+  \item[\cmd{lxc shell}] Открыть оболочку (в новых версиях).
+  \item[\cmd{lxc file push}] Скопировать файл внутрь.
+  \item[\cmd{lxc file pull}] Забрать файл наружу.
+  \item[\cmd{lxc info}] Подробная информация.
+  \item[\cmd{lxc stop}] Остановить.
+  \item[\cmd{lxc delete}] Удалить.
+\end{description}
+
+Пример работы с файлами:
+
+\begin{shell}[language=bash]
+$ echo '<h1>Hello from LXD</h1>' > index.html
+$ lxc file push index.html web1/var/www/html/index.html
+$ lxc exec web1 -- apt update
+$ lxc exec web1 -- apt install -y nginx
+$ lxc exec web1 -- systemctl enable --now nginx
+$ curl http://10.10.10.25/
+\end{shell}
+
+\section{Образы и удалённые репозитории}
+
+LXD умеет работать с несколькими источниками образов:
+
+\begin{shell}[language=bash]
+$ lxc remote list
+$ lxc image list images:
+$ lxc image list ubuntu:
+\end{shell}
+
+Образы обозначаются как \cmd{remote:distro/release}.
+Например:
+
+\begin{itemize}
+  \item \cmd{images:debian/bookworm};
+  \item \cmd{images:ubuntu/24.04};
+  \item \cmd{images:alpine/3.20};
+  \item \cmd{ubuntu:24.04}.
+\end{itemize}
+
+Созданный контейнер можно опубликовать как собственный образ:
+
+\begin{shell}[language=bash]
+$ lxc publish web1 --alias my-web-image
+$ lxc image list
+$ lxc launch my-web-image web2
+\end{shell}
+
+\begin{tipbox}
+Перед публикацией очистите контейнер от временных файлов
+и истории shell. Образ~--- это слепок файловой системы,
+и всё лишнее попадёт в него.
+\end{tipbox}
+
+\section{Ограничения и профили}
+
+Ограничения задаются на контейнер:
+
+\begin{shell}[language=bash]
+$ lxc config set web1 limits.memory 512MB
+$ lxc config set web1 limits.cpu 1
+$ lxc config set web1 limits.disk.priority 5
+$ lxc info web1
+\end{shell}
+
+Профиль~--- набор настроек, который применяется к группе
+контейнеров:
+
+\begin{shell}[language=bash]
+$ lxc profile create web
+$ lxc profile set web limits.memory 512MB
+$ lxc profile set web limits.cpu 1
+$ lxc launch images:debian/bookworm web3 \
+    --profile default --profile web
+\end{shell}
+
+Посмотреть профиль:
+
+\begin{shell}[language=bash]
+$ lxc profile show default
+$ lxc profile show web
+\end{shell}
+
+Профили удобны, когда нужно одинаково настроить десятки
+контейнеров.
+
+\section{Снимки и копирование}
+
+\begin{shell}[language=bash]
+$ lxc snapshot web1 snap0
+$ lxc info web1
+$ lxc restore web1 snap0
+$ lxc copy web1 web1-copy
+$ lxc delete web1-copy
+\end{shell}
+
+Снимок LXD хранится вместе с контейнером и учитывается в
+хранилище. Восстановление возвращает файловую систему
+к состоянию снимка.
+
+\begin{warnbox}
+\cmd{lxc restore} необратимо откатывает контейнер. Если после
+снимка были нужные изменения, сначала скопируйте их или
+сделайте новый снимок.
+\end{warnbox}
+
+\section{Проекты}
+
+Проекты разделяют контейнеры, образы и профили между командами
+или средами.
+
+\begin{shell}[language=bash]
+$ lxc project create dev
+$ lxc project set dev limits.containers 20
+$ lxc project switch dev
+$ lxc list
+$ lxc project switch default
+\end{shell}
+
+В проекте можно задать собственные квоты и ограничения.
+Это полезно на общем сервере, где разными средами пользуются
+разные люди.
+
+\section{Кластеризация}
+
+LXD умеет объединять несколько серверов в кластер с общим
+API. Контейнеры можно размещать на разных узлах и
+перемещать между ними.
+
+\begin{shell}[language=bash]
+$ lxc cluster list
+$ lxc cluster add node2
+\end{shell}
+
+Полная настройка кластера требует отдельного руководства
+и как минимум трёх узлов для кворума. Для учебного стенда
+достаточно знать, что такая возможность есть.
+
+\section{Incus}
+
+Incus устанавливается из пакетов дистрибутива или официального
+репозитория. Команды почти идентичны:
+
+\begin{shell}[language=bash]
+$ sudo apt install -y incus
+$ sudo incus admin init --auto
+$ incus launch images:debian/bookworm web1
+$ incus list
+$ incus exec web1 -- bash
+$ incus snapshot web1 snap0
+$ incus restore web1 snap0
+\end{shell}
+
+Отличия касаются деталей управления проектом и миграции.
+При переходе с LXD на Incus проверьте:
+
+\begin{itemize}
+  \item доступность образов;
+  \item совместимость хранилища;
+  \item профили и проекты;
+  \item сетевые настройки.
+\end{itemize}
+
+\begin{notebox}
+Миграция между LXD и Incus возможна, но требует планирования
+и резервных копий. Не выполняйте её на работающей системе
+без тестового стенда.
+\end{notebox}
+
+\section{LXD и Docker}
+
+LXD запускает системные контейнеры, Docker~--- прикладные.
+Их можно комбинировать:
+
+\begin{itemize}
+  \item LXD-контейнер как лёгкая машина для разработки;
+  \item Docker внутри LXD-контейнера для приложений;
+  \item LXD-виртуальная машина для полной изоляции Docker.
+\end{itemize}
+
+\begin{warnbox}
+Запуск Docker внутри непривилегированного LXD-контейнера
+требует дополнительных настроек и ослабляет изоляцию.
+Не делайте этого без понимания, зачем нужно.
+\end{warnbox}
+
+\begin{labbox}{LXD: профиль и снимок}
+\begin{enumerate}
+  \item Установите LXD и выполните \cmd{lxd init --auto}.
+  \item Запустите контейнер \cmd{web1} из образа Debian.
+  \item Установите nginx и проверьте страницу по адресу
+        контейнера.
+  \item Создайте профиль \cmd{small} с лимитом памяти 512~МБ
+        и запустите второй контейнер с этим профилем.
+  \item Снимите снимок \cmd{web1}, измените страницу,
+        восстановите снимок и проверьте результат.
+  \item Опубликуйте \cmd{web1} как образ и запустите из него
+        третий контейнер.
+  \item Удалите все созданные контейнеры и образ.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item LXD~--- менеджер системных контейнеров поверх LXC
+        с API, образами, профилями и кластером.
+  \item \cmd{lxc launch}, \cmd{lxc exec}, \cmd{lxc list}~---
+        основной рабочий набор.
+  \item Профили задают одинаковые настройки для группы
+        контейнеров.
+  \item Снимки и копии встроены и удобны в повседневной работе.
+  \item Incus~--- совместимый форк с почти теми же командами.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Чем LXD отличается от классического LXC?
+  \item Зачем нужны профили?
+  \item Как опубликовать контейнер как образ?
+  \item Чем \cmd{lxc restore} опасен?
+  \item Что общего у LXD и Incus?
+\end{selfcheck}

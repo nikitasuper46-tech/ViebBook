@@ -1,0 +1,317 @@
+\chapter{LXC на практике: типовые роли}
+\label{ch:lxc-roles}
+
+\section{От учебного контейнера к рабочему}
+
+В главе~\ref{ch:lxc-first} мы создали контейнер и поставили в него nginx.
+Настоящее окружение отличается деталями: отдельный пользователь,
+правильные права, включённые службы, ограниченные ресурсы,
+резервная копия и понятный способ обновления.
+
+В этой главе соберём три типовые роли: веб-сервер, база данных
+и внутренний DNS. Каждая роль~--- небольшой, но законченный
+рецепт, который можно повторять.
+
+\begin{tipbox}
+Не устанавливайте в один контейнер несколько ролей
+\enquote{за компанию}. Смысл контейнера в том, чтобы обновлять
+и ограничивать службы независимо. Исключение~--- очень
+маленькие стенды, где важнее экономия памяти.
+\end{tipbox}
+
+\section{Общие требования к роли}
+
+Перед установкой пакетов договоримся о правилах.
+
+\begin{enumerate}
+  \item Контейнер создаётся из минимального шаблона нужного
+        дистрибутива.
+  \item Имя контейнера отражает роль: \cmd{web1}, \cmd{db1},
+        \cmd{dns1}.
+  \item Адрес статический и вне диапазона DHCP.
+  \item Лимиты памяти, CPU и числа процессов заданы заранее.
+  \item Обновления ставятся регулярно, снимок~--- перед
+        каждым обновлением.
+  \item Данные вынесены в отдельный каталог или том.
+\end{enumerate}
+
+\section{Роль: веб-сервер}
+
+\subsection{Создание}
+
+\begin{shell}[language=bash]
+$ sudo lxc-create -n web1 -t download -- \
+    -d debian -r bookworm -a amd64
+$ sudo lxc-start -n web1 -d
+$ sudo lxc-attach -n web1
+\end{shell}
+
+\subsection{Настройка внутри}
+
+\begin{shell}[language=bash]
+# apt update
+# apt install -y nginx
+# systemctl enable nginx
+# mkdir -p /srv/site
+# echo '<h1>Hello from LXC</h1>' > /srv/site/index.html
+# chown -R www-data:www-data /srv/site
+\end{shell}
+
+Конфигурация сайта:
+
+\begin{code}[language=sh]
+server {
+    listen 80 default_server;
+    root /srv/site;
+    index index.html;
+    server_name _;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    access_log /var/log/nginx/access.log;
+    error_log  /var/log/nginx/error.log warn;
+}
+\end{code}
+
+\subsection{Данные вне контейнера}
+
+Каталог сайта удобно держать на хосте, чтобы обновлять
+содержимое без входа в контейнер:
+
+\begin{code}[language=sh]
+lxc.mount.entry = /srv/sites/web1 srv/site none bind,create=dir 0 0
+\end{code}
+
+После правки конфигурации контейнер нужно перезапустить.
+
+\begin{shell}[language=bash]
+$ sudo lxc-stop -n web1
+$ sudo lxc-start -n web1 -d
+$ curl -I http://10.0.3.50/
+\end{shell}
+
+\subsection{Лимиты}
+
+\begin{code}[language=sh]
+lxc.cgroup2.memory.max = 256M
+lxc.cgroup2.cpu.max = 50000 100000
+lxc.cgroup2.pids.max = 150
+\end{code}
+
+\section{Роль: база данных}
+
+База данных требовательнее к диску и памяти. Здесь особенно
+важны правильные лимиты и отдельное хранилище.
+
+\subsection{Создание на ZFS}
+
+\begin{shell}[language=bash]
+$ sudo zfs create zroot/lxc/db1
+$ sudo lxc-create -n db1 -t download \
+    -B zfs --zfsroot=zroot/lxc -- \
+    -d debian -r bookworm -a amd64
+$ sudo zfs set quota=20G zroot/lxc/db1
+\end{shell}
+
+\subsection{Установка PostgreSQL}
+
+\begin{shell}[language=bash]
+$ sudo lxc-attach -n db1
+# apt update
+# apt install -y postgresql
+# systemctl enable postgresql
+# systemctl start postgresql
+# sudo -u postgres psql -c 'select version();'
+\end{shell}
+
+\subsection{Доступ по сети}
+
+По умолчанию PostgreSQL слушает только \cmd{localhost}.
+Разрешим подключения из сети контейнеров и добавим пользователя.
+
+\begin{shell}[language=bash]
+# pg_conftool 16 main set listen_addresses "'*'"
+# pg_conftool 16 main set password_encryption scram-sha-256
+# systemctl restart postgresql
+# sudo -u postgres psql <<'SQL'
+CREATE ROLE app LOGIN PASSWORD 'change-me';
+CREATE DATABASE appdb OWNER app;
+SQL
+\end{shell}
+
+В \file{/etc/postgresql/16/main/pg\_hba.conf} добавьте строку
+для сети контейнеров:
+
+\begin{code}[language=sh]
+host    appdb    app    10.0.3.0/24    scram-sha-256
+\end{code}
+
+\begin{warnbox}
+Не открывайте PostgreSQL в интернет. База должна быть доступна
+только приложению, а административный доступ~--- только через
+SSH-туннель или VPN.
+\end{warnbox}
+
+\subsection{Резервное копирование}
+
+\begin{code}[language=sh]
+#!/bin/sh
+set -eu
+stamp=$(date +%F)
+sudo lxc-attach -n db1 -- \
+  sudo -u postgres pg_dump -Fc appdb \
+  > /srv/backup/appdb-$stamp.dump
+\end{code}
+
+\begin{notebox}
+\cmd{lxc-attach} выполняет команду внутри контейнера и
+перенаправляет вывод на хост. Убедитесь, что у пользователя
+есть права на запись в каталог резервных копий.
+\end{notebox}
+
+\section{Роль: внутренний DNS}
+
+Небольшой DNS-сервер удобен, чтобы обращаться к контейнерам
+по именам, а не по адресам.
+
+\begin{shell}[language=bash]
+$ sudo lxc-create -n dns1 -t download -- \
+    -d alpine -r 3.20 -a amd64
+$ sudo lxc-start -n dns1 -d
+$ sudo lxc-attach -n dns1
+# apk add --no-cache dnsmasq
+# rc-update add dnsmasq default
+# rc-service dnsmasq start
+\end{shell}
+
+Конфигурация \file{/etc/dnsmasq.conf}:
+
+\begin{code}[language=sh]
+domain-needed
+bogus-priv
+no-resolv
+server=1.1.1.1
+server=9.9.9.9
+
+local=/lab/
+domain=lab
+expand-hosts
+
+host-record=web1.lab,10.0.3.50
+host-record=db1.lab,10.0.3.51
+host-record=dns1.lab,10.0.3.53
+\end{code}
+
+Проверка с хоста:
+
+\begin{shell}[language=bash]
+$ dig @10.0.3.53 web1.lab +short
+10.0.3.50
+\end{shell}
+
+\begin{tipbox}
+В маленькой лаборатории можно обойтись файлом \file{/etc/hosts}
+в каждом контейнере. Но как только окружений становится больше
+пяти, DNS экономит время и уменьшает число ошибок.
+\end{tipbox}
+
+\section{Сводная таблица ролей}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X X X@{}}
+\toprule
+\textbf{Параметр} & \textbf{web1} & \textbf{db1} & \textbf{dns1} \\
+\midrule
+Образ & Debian & Debian & Alpine \\
+Память & 256M & 1G & 128M \\
+CPU & 0.5 ядра & 1 ядро & 0.25 ядра \\
+Данные & bind-mount & ZFS-набор & файл конфигурации \\
+Резервная копия & каталог сайта & pg\_dump & конфигурация \\
+Порты & 80 & 5432 (внутренний) & 53 \\
+\bottomrule
+\end{tabularx}
+\caption{Типовые роли LXC и их параметры}
+\label{tab:lxc-roles}
+\end{table}
+
+\section{Обновление ролей}
+
+Порядок одинаков для всех контейнеров.
+
+\begin{enumerate}
+  \item Снимок: \cmd{lxc-snapshot -n web1 -c "before upgrade"}.
+  \item \cmd{apt update \&\& apt upgrade} или \cmd{apk upgrade}.
+  \item Перезапуск службы или контейнера.
+  \item Проверка роли: страница, запрос к базе, \cmd{dig}.
+  \item Запись в журнал.
+\end{enumerate}
+
+\begin{shell}[language=bash]
+$ sudo lxc-snapshot -n web1 -c "before upgrade"
+$ sudo lxc-attach -n web1 -- sh -c 'apt update && apt -y upgrade'
+$ sudo lxc-stop -n web1
+$ sudo lxc-start -n web1 -d
+$ curl -I http://10.0.3.50/
+\end{shell}
+
+\section{Документирование}
+
+Для каждой роли заведите короткую карточку.
+
+\begin{code}[language=sh]
+## web1
+
+- Роль: статический сайт
+- Образ: debian/bookworm, создан 2026-11-20
+- Адрес: 10.0.3.50/24, шлюз 10.0.3.1
+- Данные: /srv/sites/web1 на хосте (bind-mount)
+- Лимиты: 256M RAM, 0.5 CPU, 150 pids
+- Обновление: apt upgrade + перезапуск контейнера
+- Проверка: curl -I http://10.0.3.50/ -> 200
+- Снимок: lxc-snapshot -n web1
+\end{code}
+
+\begin{labbox}{Три роли на одном хосте}
+\begin{enumerate}
+  \item Создайте \cmd{web1}, \cmd{db1} и \cmd{dns1}
+        по рецептам главы.
+  \item Настройте статические адреса и проверьте связность
+        между контейнерами.
+  \item Ограничьте ресурсы и убедитесь, что лимиты
+        применились через \cmd{lxc-cgroup}.
+  \item Настройте резервное копирование базы по расписанию
+        через \cmd{cron}.
+  \item Обновите пакеты в \cmd{web1} с предварительным
+        снимком.
+  \item Заполните карточки всех трёх контейнеров.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Роль~--- это контейнер с одной службой, статическим
+        адресом, лимитами и понятным способом обновления.
+  \item Данные выносят из контейнера: bind-mount, ZFS-набор
+        или отдельный том.
+  \item База данных требует отдельного хранилища,
+        сетевых правил доступа и дампов.
+  \item Внутренний DNS упрощает работу, когда контейнеров
+        больше пяти.
+  \item Каждая роль документируется короткой карточкой.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Почему данные роли выносят за пределы контейнера?
+  \item Какие лимиты имеет смысл задать веб-серверу
+        и почему?
+  \item Почему PostgreSQL не должен слушать \cmd{0.0.0.0}
+        без файрвола?
+  \item Зачем нужен внутренний DNS в небольшой лаборатории?
+  \item Что должно быть в карточке роли?
+\end{selfcheck}

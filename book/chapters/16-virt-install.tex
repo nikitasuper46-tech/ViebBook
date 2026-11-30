@@ -1,0 +1,275 @@
+\chapter{virt-install, cloud-init и virt-manager}
+\label{ch:virt-install}
+
+\section{Зачем virt-install}
+
+Собирать XML вручную полезно для понимания, но для повседневного
+создания машин есть \cmd{virt-install}. Она задаёт параметры
+командной строкой, сама создаёт диск, генерирует XML, определяет
+домен и запускает установку.
+
+\begin{shell}[language=bash]
+$ virt-install --name debian12 \
+    --memory 2048 \
+    --vcpus 2 \
+    --disk size=20,format=qcow2 \
+    --cdrom /var/lib/libvirt/images/debian-12.9.0-amd64-netinst.iso \
+    --os-variant debian12 \
+    --network network=default,model=virtio \
+    --graphics vnc,listen=127.0.0.1 \
+    --noautoconsole
+\end{shell}
+
+Разберём параметры:
+
+\begin{description}[style=nextline]
+  \item[\texttt{--name}] Имя домена.
+  \item[\texttt{--memory}] Память в мебибайтах.
+  \item[\texttt{--vcpus}] Число процессоров.
+  \item[\texttt{--disk size=20}] Создать диск 20~ГБ в пуле
+        по умолчанию.
+  \item[\texttt{--cdrom}] Установочный ISO.
+  \item[\texttt{--os-variant}] Подсказка libvirt об оптимизациях
+        для гостя.
+  \item[\texttt{--network}] Сеть и модель карты.
+  \item[\texttt{--graphics}] Тип графики и адрес прослушивания.
+  \item[\texttt{--noautoconsole}] Не открывать консоль
+        автоматически.
+\end{description}
+
+Список поддерживаемых вариантов ОС:
+
+\begin{shell}[language=bash]
+$ osinfo-query os | grep -i -E 'debian|ubuntu|freebsd'
+\end{shell}
+
+Указывайте ближайший вариант: он влияет на драйверы, таймеры
+и параметры загрузки. Если точного совпадения нет, выберите
+предыдущую версию дистрибутива.
+
+\section{Установка и импорт}
+
+После запуска подключитесь к VNC:
+
+\begin{shell}[language=bash]
+$ virt-viewer --connect qemu:///system debian12
+\end{shell}
+
+или узнайте порт через \cmd{virsh vncdisplay debian12}.
+
+Если диск с системой уже существует, используйте \cmd{--import}
+и не указывайте установочный носитель:
+
+\begin{shell}[language=bash]
+$ virt-install --name imported \
+    --memory 2048 --vcpus 2 \
+    --disk /var/lib/libvirt/images/appliance.qcow2,bus=virtio \
+    --os-variant debian12 \
+    --import \
+    --network network=default \
+    --graphics vnc,listen=127.0.0.1
+\end{shell}
+
+\begin{notebox}
+При \cmd{--import} libvirt не копирует диск, а использует его
+по указанному пути. Убедитесь, что путь постоянный и файл
+не будет случайно удалён.
+\end{notebox}
+
+\section{Cloud-образы}
+
+Современный способ~--- взять готовый cloud-образ и настроить его
+при первом запуске через cloud-init. Образ уже содержит
+необходимые драйверы и агент, который применяет пользовательские
+данные.
+
+Скачаем образ Ubuntu:
+
+\begin{shell}[language=bash]
+$ cd /var/lib/libvirt/images
+$ sudo wget https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+$ sudo qemu-img resize noble-server-cloudimg-amd64.img 20G
+\end{shell}
+
+Создадим пользовательские данные \file{user-data}:
+
+\begin{yaml}[language=yaml]
+#cloud-config
+users:
+  - name: student
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAA... your-key-here
+
+package_update: true
+packages:
+  - nginx
+  - curl
+
+runcmd:
+  - systemctl enable --now nginx
+\end{yaml}
+
+И метаданные \file{meta-data}:
+
+\begin{yaml}[language=yaml]
+instance-id: cloud1
+local-hostname: cloud1
+\end{yaml}
+
+Соберём seed-образ:
+
+\begin{shell}[language=bash]
+$ sudo apt install -y cloud-image-utils
+$ cloud-localds seed-cloud1.iso user-data meta-data
+\end{shell}
+
+Запустим машину:
+
+\begin{shell}[language=bash]
+$ sudo virt-install --name cloud1 \
+    --memory 2048 --vcpus 2 \
+    --disk /var/lib/libvirt/images/noble-server-cloudimg-amd64.img,bus=virtio \
+    --disk /var/lib/libvirt/images/seed-cloud1.iso,device=cdrom \
+    --os-variant ubuntu24.04 \
+    --import \
+    --network network=default,model=virtio \
+    --graphics none \
+    --console pty,target_type=serial
+\end{shell}
+
+Через минуту cloud-init создаст пользователя \cmd{student}
+с вашим ключом. Подключитесь по SSH, узнав адрес:
+
+\begin{shell}[language=bash]
+$ sudo virsh domifaddr cloud1
+$ ssh student@192.168.122.x
+\end{shell}
+
+\begin{tipbox}
+Если SSH не подключается, проверьте, что машина получила адрес,
+а cloud-init завершился. В консоли \cmd{virsh console cloud1}
+можно увидеть журнал загрузки. Логи cloud-init лежат в
+\file{/var/log/cloud-init.log} и \file{/var/log/cloud-init-output.log}.
+\end{tipbox}
+
+\section{Ключи и пароли}
+
+Пароль в cloud-образе по умолчанию отключён. Это правильно:
+SSH-ключи безопаснее паролей. Если пароль всё же нужен для
+учебного стенда, добавьте в \file{user-data}:
+
+\begin{yaml}[language=yaml]
+chpasswd:
+  list: |
+    student:ChangeMe123
+  expire: false
+ssh_pwauth: true
+\end{yaml}
+
+\begin{warnbox}
+Не используйте простые пароли и не открывайте SSH в интернет
+без необходимости. Учебная машина с паролем \cmd{student:student}
+будет подобрана автоматическими сканерами в течение часов.
+\end{warnbox}
+
+\section{virt-manager}
+
+\cmd{virt-manager}~--- графическое приложение для управления
+libvirt. Оно показывает список машин, позволяет создавать их
+мышью, смотреть экран и править оборудование.
+
+\begin{shell}[language=bash]
+$ sudo apt install -y virt-manager
+$ virt-manager
+\end{shell}
+
+Для работы с удалённым сервером используйте подключение
+\url{qemu+ssh://user@server/system}. Это удобно для учебного
+стенда, но не требуется для изучения команд.
+
+\cmd{virt-viewer}~--- лёгкий клиент только для экрана:
+
+\begin{shell}[language=bash]
+$ virt-viewer --connect qemu:///system --wait cloud1
+\end{shell}
+
+\section{Редактирование образов}
+
+Иногда нужно поменять образ без запуска машины. Для этого есть
+\cmd{guestfish} и \cmd{virt-customize} из пакета \cmd{libguestfs-tools}:
+
+\begin{shell}[language=bash]
+$ sudo apt install -y libguestfs-tools
+$ sudo virt-customize -a disk.qcow2 --install nginx
+$ sudo virt-customize -a disk.qcow2 \
+    --root-password password:ChangeMe123
+$ sudo guestfish --ro -a disk.qcow2 -i ls /
+\end{shell}
+
+\begin{warnbox}
+Не монтируйте образ, который используется работающей машиной.
+Это может привести к повреждению файловой системы гостя.
+Останавливайте домен перед редактированием.
+\end{warnbox}
+
+\section{Полезные параметры virt-install}
+
+\begin{itemize}
+  \item \cmd{--vcpus 2,maxvcpus=4}~--- горячее добавление
+        процессоров, если гость поддерживает.
+  \item \cmd{--memory 2048,maxmemory=4096}~--- горячее
+        изменение памяти.
+  \item \cmd{--cpu host-passthrough}~--- максимальная
+        производительность.
+  \item \cmd{--machine q35}~--- современный чипсет.
+  \item \cmd{--boot uefi}~--- загрузка через UEFI.
+  \item \cmd{--graphics spice,listen=127.0.0.1}~--- SPICE
+        вместо VNC.
+  \item \cmd{--autostart}~--- включить автозапуск.
+  \item \cmd{--print-xml}~--- только сгенерировать XML,
+        не создавать домен.
+\end{itemize}
+
+\begin{labbox}{Cloud-машина за пять минут}
+\begin{enumerate}
+  \item Скачайте cloud-образ Ubuntu и увеличьте его до 20~ГБ.
+  \item Сгенерируйте SSH-ключ, если его нет:
+        \cmd{ssh-keygen -t ed25519}.
+  \item Создайте \file{user-data} с пользователем \cmd{student},
+        вашим публичным ключом и пакетом nginx.
+  \item Соберите seed-образ через \cmd{cloud-localds}.
+  \item Запустите \cmd{virt-install} с \cmd{--import}
+        и последовательной консолью.
+  \item Найдите адрес через \cmd{virsh domifaddr}, подключитесь
+        по SSH и проверьте \cmd{curl localhost}.
+  \item Сделайте снимок домена и вернитесь к нему после
+        изменения файла на веб-сервере.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item \cmd{virt-install} создаёт домен, диск и установку
+        одной командой.
+  \item \cmd{--os-variant} подсказывает libvirt оптимальные
+        параметры гостя.
+  \item Cloud-образы настраиваются через cloud-init и seed-образ.
+  \item SSH-ключи безопаснее паролей; пароль по умолчанию
+        отключён.
+  \item \cmd{virt-manager} и \cmd{virt-viewer} дают графический
+        доступ, \cmd{virt-customize} правит образы без запуска.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Чем \cmd{--cdrom} отличается от \cmd{--import}?
+  \item Зачем нужен \cmd{--os-variant}?
+  \item Что делает cloud-init и какие файлы ему нужны?
+  \item Почему в cloud-образе нельзя войти по паролю сразу
+        после запуска?
+  \item Чем опасна правка образа, используемого работающей
+        машиной?
+\end{selfcheck}

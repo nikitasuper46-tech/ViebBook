@@ -1,0 +1,258 @@
+\chapter{Сети LXC}
+
+\section{Как устроена сеть по умолчанию}
+
+После установки LXC служба \cmd{lxc-net} создаёт мост
+\cmd{lxcbr0}. Контейнеры подключаются к нему через пары veth,
+получают адреса по DHCP и выходят в интернет через NAT.
+
+Схема:
+
+\begin{itemize}
+  \item \cmd{lxcbr0} на хосте~--- \cmd{10.0.3.1/24};
+  \item DHCP и DNS~--- dnsmasq, запущенный \cmd{lxc-net};
+  \item контейнеры~--- \cmd{10.0.3.2}--\cmd{10.0.3.254};
+  \item NAT~--- правила iptables/nftables, создаваемые службой.
+\end{itemize}
+
+Посмотреть состояние:
+
+\begin{shell}[language=bash]
+$ systemctl status lxc-net --no-pager
+$ ip addr show lxcbr0
+$ ip route
+$ sudo lxc-ls -f
+\end{shell}
+
+Конфигурация сети по умолчанию находится в
+\file{/etc/default/lxc-net} (Debian/Ubuntu):
+
+\begin{code}[language=sh]
+USE_LXC_BRIDGE="true"
+LXC_BRIDGE="lxcbr0"
+LXC_ADDR="10.0.3.1"
+LXC_NETMASK="255.255.255.0"
+LXC_NETWORK="10.0.3.0/24"
+LXC_DHCP_RANGE="10.0.3.2,10.0.3.254"
+LXC_DHCP_MAX="253"
+\end{code}
+
+После изменения выполните:
+
+\begin{shell}[language=bash]
+$ sudo systemctl restart lxc-net
+$ sudo systemctl status lxc-net --no-pager
+\end{shell}
+
+\begin{warnbox}
+Перезапуск \cmd{lxc-net} на работающем хосте может на короткое
+время прервать сеть контейнеров. Не делайте этого на production
+без предупреждения.
+\end{warnbox}
+
+\section{Сетевой интерфейс контейнера}
+
+Стандартная конфигурация в файле контейнера:
+
+\begin{code}[language=sh]
+lxc.net.0.type = veth
+lxc.net.0.link = lxcbr0
+lxc.net.0.flags = up
+lxc.net.0.name = eth0
+\end{code}
+
+\begin{description}[style=nextline]
+  \item[\texttt{type = veth}] Виртуальная пара Ethernet.
+        Один конец в контейнере, другой в мосте хоста.
+  \item[\texttt{link = lxcbr0}] Мост, к которому подключается
+        контейнер.
+  \item[\texttt{flags = up}] Поднять интерфейс при запуске.
+  \item[\texttt{name = eth0}] Имя интерфейса внутри контейнера.
+\end{description}
+
+\section{Статический адрес}
+
+DHCP удобен, но для сервера часто нужен предсказуемый адрес.
+
+\begin{code}[language=sh]
+lxc.net.0.type = veth
+lxc.net.0.link = lxcbr0
+lxc.net.0.flags = up
+lxc.net.0.name = eth0
+lxc.net.0.ipv4.address = 10.0.3.50/24
+lxc.net.0.ipv4.gateway = 10.0.3.1
+\end{code}
+
+Не забудьте исключить адрес из диапазона DHCP или зарезервировать
+его, иначе dnsmasq может выдать тот же адрес другому контейнеру.
+Проще всего сузить \cmd{LXC\_DHCP\_RANGE}, например до
+\cmd{10.0.3.100,10.0.3.200}, и использовать
+\cmd{10.0.3.50} для статических адресов.
+
+Проверка:
+
+\begin{shell}[language=bash]
+$ sudo lxc-info -n web1 -iH
+10.0.3.50
+$ sudo lxc-attach -n web1 -- ip route
+default via 10.0.3.1 dev eth0
+\end{shell}
+
+\section{Несколько интерфейсов}
+
+Контейнер может иметь несколько сетевых карт. Нумерация
+начинается с нуля:
+
+\begin{code}[language=sh]
+lxc.net.0.type = veth
+lxc.net.0.link = lxcbr0
+lxc.net.0.flags = up
+lxc.net.0.name = eth0
+
+lxc.net.1.type = veth
+lxc.net.1.link = lxcbr0
+lxc.net.1.flags = up
+lxc.net.1.name = eth1
+lxc.net.1.ipv4.address = 10.0.3.51/24
+\end{code}
+
+Так делают, когда нужно разделить трафик приложения и
+управления, либо подключить контейнер к двум разным мостам.
+
+\section{macvlan: адрес из внешней сети}
+
+В режиме \cmd{macvlan} контейнер получает собственный MAC-адрес
+и выглядит в физической сети как отдельное устройство.
+
+\begin{code}[language=sh]
+lxc.net.0.type = macvlan
+lxc.net.0.link = enp1s0
+lxc.net.0.flags = up
+lxc.net.0.name = eth0
+lxc.net.0.macvlan.mode = bridge
+lxc.net.0.ipv4.address = 192.168.1.50/24
+lxc.net.0.ipv4.gateway = 192.168.1.1
+\end{code}
+
+Плюсы: контейнер виден в локальной сети напрямую, не нужен NAT.
+Минусы: хост часто не может общаться с контейнером через тот же
+интерфейс; DHCP и широковещательные протоколы могут работать
+нестабильно; на Wi-Fi macvlan обычно не работает.
+
+\begin{notebox}
+Если после настройки macvlan контейнер не пингует шлюз,
+проверьте, что физический интерфейс не является беспроводным
+и что коммутатор не блокирует незнакомые MAC-адреса.
+\end{notebox}
+
+\section{Мост в локальную сеть}
+
+Если на хосте уже есть мост \cmd{br0}, контейнер можно подключить
+к нему напрямую:
+
+\begin{code}[language=sh]
+lxc.net.0.type = veth
+lxc.net.0.link = br0
+lxc.net.0.flags = up
+lxc.net.0.name = eth0
+\end{code}
+
+Адрес можно получить по DHCP из локальной сети или задать
+статически. Этот режим удобен на серверах, где мост уже
+существует для виртуальных машин.
+
+\section{Проброс портов}
+
+Контейнеры в NAT-сети недоступны снаружи. Чтобы опубликовать
+веб-сервер на порту 8080 хоста:
+
+\begin{shell}[language=bash]
+$ sudo sysctl -w net.ipv4.ip_forward=1
+$ sudo iptables -t nat -A PREROUTING -i enp1s0 \
+    -p tcp --dport 8080 -j DNAT --to-destination 10.0.3.50:80
+$ sudo iptables -A FORWARD -p tcp -d 10.0.3.50 \
+    --dport 80 -j ACCEPT
+\end{shell}
+
+Проверка:
+
+\begin{shell}[language=bash]
+$ curl -I http://192.168.1.10:8080/
+\end{shell}
+
+Здесь \cmd{192.168.1.10}~--- адрес хоста. Не забудьте сохранить
+правила: \cmd{iptables-save} или настройки firewalld.
+
+\begin{tipbox}
+Если на хосте используется nftables, правило будет выглядеть
+иначе. Сначала посмотрите существующие правила:
+\cmd{sudo nft list ruleset}. Не смешивайте iptables и nftables
+в одной системе без понимания, кто из них главный.
+\end{tipbox}
+
+\section{DNS}
+
+В контейнере \file{/etc/resolv.conf} создаётся шаблоном. Если
+DNS не работает, проверьте:
+
+\begin{shell}[language=bash]
+$ sudo lxc-attach -n web1 -- cat /etc/resolv.conf
+$ sudo lxc-attach -n web1 -- getent hosts example.com
+$ sudo lxc-attach -n web1 -- ping -c 3 1.1.1.1
+\end{shell}
+
+Если ping по IP работает, а имена не разрешаются~--- проблема
+в DNS. Если не работает и ping, проверьте маршрут и мост.
+
+\section{Диагностика}
+
+\begin{description}[style=nextline]
+  \item[Контейнер без адреса] Проверьте \cmd{lxc-net},
+        диапазон DHCP и \cmd{lxc.net.0.flags = up}.
+  \item[Нет выхода наружу] Проверьте \cmd{iptables -t nat -L -n -v}
+        и \cmd{net.ipv4.ip\_forward}.
+  \item[Адрес конфликтует] Два контейнера получили одинаковый
+        IP. Сузьте DHCP-диапазон и используйте статические
+        адреса вне его.
+  \item[macvlan не работает] Проверьте тип физического
+        интерфейса и настройки коммутатора.
+  \item[Нет DNS] Проверьте \file{resolv.conf} и доступность
+        \cmd{10.0.3.1} как DNS.
+\end{description}
+
+\begin{labbox}{Статический адрес и публикация}
+\begin{enumerate}
+  \item Создайте контейнер \cmd{web2}.
+  \item Настройте статический адрес \cmd{10.0.3.50/24}
+        и шлюз \cmd{10.0.3.1}.
+  \item Установите nginx и проверьте доступ с хоста по
+        адресу контейнера.
+  \item Настройте проброс порта \cmd{8080} хоста на
+        \cmd{10.0.3.50:80}.
+  \item Проверьте доступ с другой машины.
+  \item Создайте второй контейнер с macvlan и адресом из
+        локальной сети. Сравните удобство и ограничения.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Сеть по умолчанию~--- мост \cmd{lxcbr0} с DHCP
+        и NAT.
+  \item veth-пара соединяет контейнер с мостом.
+  \item Статический адрес задаётся в конфигурации и должен
+        быть вне диапазона DHCP.
+  \item macvlan даёт контейнеру адрес внешней сети, но имеет
+        ограничения.
+  \item Проброс портов выполняется файрволом хоста.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Какой адрес имеет мост \cmd{lxcbr0} по умолчанию?
+  \item Почему статический адрес нельзя брать из диапазона DHCP?
+  \item В чём преимущество и недостаток macvlan?
+  \item Как опубликовать веб-сервер контейнера на порту хоста?
+  \item Что проверить, если контейнер не получает адрес?
+\end{selfcheck}

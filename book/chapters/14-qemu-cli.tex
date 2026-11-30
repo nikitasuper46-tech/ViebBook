@@ -1,0 +1,257 @@
+\chapter{QEMU без libvirt}
+
+\section{Зачем запускать QEMU вручную}
+
+libvirt удобен, но скрывает детали. Если сразу начать с
+\cmd{virt-install}, трудно понять, что именно происходит с диском,
+сетью и параметрами машины. Запуск QEMU вручную~--- лучший способ
+увидеть эти детали. Кроме того, QEMU пригодится для разовых задач,
+конвертации образов и отладки.
+
+\section{Образы дисков}
+
+QEMU работает с файлами образов. Два основных формата:
+
+\begin{description}[style=nextline]
+  \item[raw] Побайтовое содержимое диска. Просто, быстро, но
+        файл занимает весь заявленный размер (если не разреженный).
+  \item[qcow2] Формат QEMU с поддержкой сжатия, снимков,
+        разреженных файлов и backing-файлов. Основной выбор
+        для виртуальных машин.
+\end{description}
+
+Создадим диск на 20~ГБ:
+
+\begin{shell}[language=bash]
+$ qemu-img create -f qcow2 /vm/debian.qcow2 20G
+Formatting '/vm/debian.qcow2', fmt=qcow2 cluster_size=65536 ...
+$ qemu-img info /vm/debian.qcow2
+image: /vm/debian.qcow2
+file format: qcow2
+virtual size: 20 GiB (21474836480 bytes)
+disk size: 196 KiB
+\end{shell}
+
+Обратите внимание: виртуальный размер 20~ГБ, а на диске занято
+меньше мегабайта. qcow2 растёт по мере записи.
+
+Другие полезные команды:
+
+\begin{shell}[language=bash]
+$ qemu-img convert -O qcow2 disk.raw disk.qcow2
+$ qemu-img resize disk.qcow2 +5G
+$ qemu-img check disk.qcow2
+$ qemu-img snapshot -c clean disk.qcow2
+$ qemu-img snapshot -l disk.qcow2
+$ qemu-img snapshot -a clean disk.qcow2
+\end{shell}
+
+\begin{warnbox}
+Перед \cmd{qemu-img resize} сделайте резервную копию. Увеличение
+диска безопаснее уменьшения; уменьшать qcow2 без подготовки
+данных внутри гостя нельзя.
+\end{warnbox}
+
+\section{Запуск с ISO}
+
+Скачаем установочный образ Debian и запустим машину.
+
+\begin{shell}[language=bash]
+$ qemu-system-x86_64 \
+    -enable-kvm \
+    -machine q35 \
+    -cpu host \
+    -m 2048 \
+    -smp 2 \
+    -drive file=/vm/debian.qcow2,if=virtio,format=qcow2 \
+    -cdrom /vm/debian-12.9.0-amd64-netinst.iso \
+    -boot d \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -device virtio-net-pci,netdev=net0 \
+    -display none \
+    -vnc 127.0.0.1:1 \
+    -monitor stdio
+\end{shell}
+
+Разберём ключевые параметры:
+
+\begin{description}[style=nextline]
+  \item[\texttt{-enable-kvm}] Использовать аппаратное ускорение.
+  \item[\texttt{-machine q35}] Современный чипсет с PCI Express.
+  \item[\texttt{-cpu host}] Передать гостю возможности процессора
+        хоста.
+  \item[\texttt{-m 2048}] 2~ГБ оперативной памяти.
+  \item[\texttt{-smp 2}] Два виртуальных процессора.
+  \item[\texttt{-drive ...,if=virtio}] Диск через быстрый
+        virtio-интерфейс.
+  \item[\texttt{-cdrom}] Установочный ISO.
+  \item[\texttt{-boot d}] Загрузиться с CD-ROM.
+  \item[\texttt{-netdev user,...}] Пользовательская сеть с
+        пробросом порта 2222 хоста на 22 гостя.
+  \item[\texttt{-vnc 127.0.0.1:1}] VNC только на localhost,
+        порт 5901.
+  \item[\texttt{-monitor stdio}] Монитор QEMU в текущем терминале.
+\end{description}
+
+Подключитесь VNC-клиентом к \cmd{127.0.0.1:5901} и установите
+систему. Если вы работаете на удалённом сервере, используйте
+SSH-туннель:
+
+\begin{shell}[language=bash]
+$ ssh -L 5901:127.0.0.1:5901 user@server
+\end{shell}
+
+\section{Монитор QEMU}
+
+Монитор~--- это интерактивная консоль управления машиной. В режиме
+\cmd{-monitor stdio} он доступен прямо в терминале. Полезные
+команды:
+
+\begin{shell}[language=sh]
+(qemu) info status
+(qemu) info block
+(qemu) info network
+(qemu) info cpus
+(qemu) savevm clean
+(qemu) loadvm clean
+(qemu) quit
+\end{shell}
+
+Команды \cmd{savevm} и \cmd{loadvm} создают и восстанавливают
+внутренние снимки qcow2. Они работают, только если диск в формате
+qcow2 и машина запущена.
+
+\begin{tipbox}
+Если терминал занят монитором и вы не видите приглашение,
+нажмите \cmd{Ctrl-A C} в режиме \cmd{-nographic}. В режиме
+\cmd{-monitor stdio} приглашение \cmd{(qemu)} видно сразу.
+\end{tipbox}
+
+\section{Сеть: пользовательский режим}
+
+Режим \cmd{user}~--- самый простой. QEMU создаёт внутри
+виртуальную сеть:
+
+\begin{itemize}
+  \item гость получает адрес \cmd{10.0.2.15};
+  \item шлюз~--- \cmd{10.0.2.2};
+  \item DNS~--- \cmd{10.0.2.3};
+  \item наружу гость выходит через NAT, устроенный QEMU;
+  \item снаружи гость недоступен, если не настроен \cmd{hostfwd}.
+\end{itemize}
+
+Проброс порта \cmd{hostfwd=tcp::2222-:22} означает: слушать
+порт 2222 на хосте и передавать соединения на порт 22 гостя.
+После установки SSH можно подключиться:
+
+\begin{shell}[language=bash]
+$ ssh -p 2222 user@127.0.0.1
+\end{shell}
+
+Ограничения пользовательского режима: нет ICMP (ping может
+не работать), нет широковещательных запросов, некоторые протоколы
+ведут себя нестандартно. Для большинства учебных задач этого
+достаточно.
+
+\section{Сеть: tap и мост}
+
+Для полноценного сетевого присутствия используют tap-интерфейс
+и мост.
+
+\begin{shell}[language=bash]
+$ sudo ip tuntap add dev tap0 mode tap user "$USER"
+$ sudo ip link set tap0 up
+$ sudo ip link add br0 type bridge
+$ sudo ip link set br0 up
+$ sudo ip link set tap0 master br0
+\end{shell}
+
+Запуск QEMU с tap:
+
+\begin{shell}[language=bash]
+$ qemu-system-x86_64 \
+    -enable-kvm -m 2048 -smp 2 \
+    -drive file=/vm/debian.qcow2,if=virtio,format=qcow2 \
+    -netdev tap,id=net0,ifname=tap0,script=no,downscript=no \
+    -device virtio-net-pci,netdev=net0 \
+    -display none -vnc 127.0.0.1:1
+\end{shell}
+
+Чтобы гость вышел в интернет, мост должен быть связан с физическим
+интерфейсом или с NAT-правилами. Настройка моста на хосте~---
+отдельная тема, и libvirt делает её удобнее. Поэтому для постоянной
+работы мы перейдём на libvirt.
+
+\section{Остановка и состояние}
+
+Корректно завершить работу можно изнутри гостя командой
+\cmd{poweroff} или \cmd{shutdown -h now}. Если система зависла,
+в мониторе есть \cmd{quit} (резкое завершение) и \cmd{system\_powerdown}
+(имитация нажатия кнопки питания).
+
+Состояние процесса QEMU можно посмотреть с хоста:
+
+\begin{shell}[language=bash]
+$ ps aux | grep qemu
+$ sudo ss -lntp | grep qemu
+\end{shell}
+
+\begin{notebox}
+Не убивайте QEMU сигналом \cmd{KILL} без крайней необходимости.
+Для гостя это равносильно выдёргиванию шнура питания. Сначала
+попробуйте корректное завершение.
+\end{notebox}
+
+\section{Полезные возможности}
+
+\begin{itemize}
+  \item \textbf{Общие папки.} virtio-9p или virtiofs позволяют
+        делиться каталогом хоста с гостем.
+  \item \textbf{Проброс USB.} \cmd{-device usb-host,...} отдаёт
+        гостю физическое USB-устройство.
+  \item \textbf{Последовательная консоль.} \cmd{-serial mon:stdio}
+        или \cmd{-nographic} удобны для серверных гостей.
+  \item \textbf{Снимки.} Внутренние снимки qcow2 или внешние
+        через \cmd{qemu-img} и backing-файлы.
+  \item \textbf{Гостевая память.} \cmd{-mem-path} и huge pages
+        уменьшают накладные расходы.
+\end{itemize}
+
+\begin{labbox}{Установка Alpine в QEMU}
+\begin{enumerate}
+  \item Создайте диск \cmd{qemu-img create -f qcow2 alpin.qcow2 8G}.
+  \item Запустите QEMU с ISO Alpine, пользовательской сетью
+        и пробросом порта 2222 на 22.
+  \item Подключитесь по VNC, выполните \cmd{setup-alpine},
+        установите систему на диск \cmd{vda}.
+  \item После перезагрузки подключитесь по SSH:
+        \cmd{ssh -p 2222 root@127.0.0.1}.
+  \item Внутри гостя проверьте \cmd{ip addr}, \cmd{ip route},
+        \cmd{ping 10.0.2.2}.
+  \item Сделайте снимок \cmd{qemu-img snapshot -c clean alpin.qcow2},
+        измените файл, восстановите снимок и проверьте откат.
+\end{enumerate}
+
+Дополнительно: попробуйте подключить второй диск и найти его
+внутри гостя как \cmd{/dev/vdb}.
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item qemu-img создаёт, конвертирует и исследует образы дисков.
+  \item qcow2 поддерживает разреженные файлы, снимки и сжатие.
+  \item Ручной запуск QEMU помогает понять параметры машин.
+  \item Пользовательская сеть проста, но ограничена; tap и мост
+        дают полноценное сетевое присутствие.
+  \item Монитор QEMU управляет питанием, снимками и устройствами.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Чем qcow2 удобнее raw и в чём может проигрывать?
+  \item Что означает \cmd{hostfwd=tcp::2222-:22}?
+  \item Почему в пользовательской сети может не работать ping?
+  \item Зачем нужен \cmd{-boot d} при установке с ISO?
+  \item Чем \cmd{system\_powerdown} отличается от \cmd{quit}?
+\end{selfcheck}

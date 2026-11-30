@@ -1,0 +1,290 @@
+\chapter{Сети для jail}
+
+\section{Две модели сети}
+
+У jail есть два принципиально разных способа работы с сетью.
+
+\textbf{Общий сетевой стек.} Jail использует сетевой стек хоста,
+но ему разрешены только назначенные IP-адреса. Это простой режим:
+достаточно добавить алиас на интерфейс. Ограничения: нельзя менять
+маршруты и правила файрвола, нельзя использовать собственный
+\cmd{localhost} на 127.0.0.1, а набор портов делится с хостом.
+
+\textbf{VNET.} Jail получает собственный виртуальный сетевой стек:
+свои интерфейсы, адреса, таблицу маршрутизации, loopback и файрвол.
+Это ближе к виртуальной машине и гораздо гибче, но требует
+дополнительной настройки мостов и NAT.
+
+Начнём с простого режима, затем освоим VNET.
+
+\section{Общий стек: адреса и алиасы}
+
+Каждый jail должен иметь хотя бы один адрес, назначенный хосту.
+Если адрес не совпадает ни с одним интерфейсом хоста, jail
+не сможет принимать пакеты.
+
+\begin{shell}[language=bash]
+# ifconfig vtnet0 alias 192.168.122.101/24
+# sysrc ifconfig_vtnet0_alias1="inet 192.168.122.101/24"
+\end{shell}
+
+В \file{jail.conf} адрес указывается в параметре \cmd{ip4.addr}.
+Можно перечислить несколько адресов:
+
+\begin{code}[language=jailconf]
+api {
+    host.hostname = "api.lab";
+    path = "/jails/api";
+    ip4.addr = "192.168.122.101,192.168.122.102";
+    interface = "vtnet0";
+    mount.devfs;
+}
+\end{code}
+
+Оба адреса должны быть алиасами на интерфейсе. Внутри jail
+оба адреса будут доступны для привязки служб.
+
+\begin{tipbox}
+Если jail нужен только исходящий доступ, без собственного адреса,
+можно использовать \cmd{ip4.addr = "inherit"}. Тогда jail
+работает через адрес хоста, но не может принимать входящие
+соединения на отдельный адрес. Это удобно для сборок и
+одноразовых задач.
+\end{tipbox}
+
+\section{Порты и конфликты}
+
+В общем стеке порты принадлежат хосту. Если nginx на хосте уже
+слушает \cmd{0.0.0.0:80}, jail не сможет занять тот же порт,
+даже если у него другой IP. Решение~--- привязывать службу
+к конкретному адресу jail:
+
+\begin{code}[language=nginx]
+listen 192.168.122.100:80;
+\end{code}
+
+Или использовать VNET, где у каждого jail свой набор портов.
+
+\begin{warnbox}
+Не запускайте в разных джейлах службы, которые слушают
+\cmd{0.0.0.0} на одном и том же порту в общем стеке. Это
+не сработает и приведёт к трудноуловимой ошибке \enquote{address
+already in use}.
+\end{warnbox}
+
+\section{VNET: собственный сетевой стек}
+
+Для VNET нужен виртуальный интерфейс epair~--- пара соединённых
+концов виртуального кабеля. Один конец остаётся на хосте, второй
+перемещается в jail.
+
+Загрузим модуль и создадим пару:
+
+\begin{shell}[language=bash]
+# kldload if_epair
+# ifconfig epair create
+epair0a
+# ifconfig epair0a
+epair0a: flags=...
+\end{shell}
+
+Созданы два интерфейса: \cmd{epair0a} и \cmd{epair0b}. Хосту
+достаётся сторона \cmd{a}, jail~--- сторона \cmd{b}. Чтобы пара
+не исчезла после перезагрузки, добавьте модуль в загрузчик:
+
+\begin{shell}[language=bash]
+# echo 'if_epair_load="YES"' >> /boot/loader.conf
+\end{shell}
+
+Настроим хостевую сторону как шлюз для сети джейлов:
+
+\begin{shell}[language=bash]
+# ifconfig epair0a inet 10.0.0.1/24 up
+# sysctl net.inet.ip.forwarding=1
+# sysrc gateway_enable="YES"
+\end{shell}
+
+Чтобы пара создавалась автоматически при каждом запуске, поручим
+это параметрам jail. Команда \cmd{exec.prestart} выполняется
+на хосте до старта, а \cmd{exec.poststop}~--- после остановки.
+
+\begin{code}[language=jailconf]
+vnetjail {
+    host.hostname = "vnet.lab";
+    path = "/jails/vnet";
+    vnet;
+    vnet.interface = "epair0b";
+    exec.prestart = "ifconfig epair0 create 2>/dev/null; ifconfig epair0a inet 10.0.0.1/24 up";
+    exec.poststop = "ifconfig epair0a destroy";
+    mount.devfs;
+}
+\end{code}
+
+Внутри jail нужно настроить интерфейс и маршрут по умолчанию.
+Это делается в \file{/jails/vnet/etc/rc.conf}:
+
+\begin{shell}[language=bash]
+ifconfig_epair0b="inet 10.0.0.2/24"
+defaultrouter="10.0.0.1"
+\end{shell}
+
+После запуска проверьте:
+
+\begin{shell}[language=bash]
+# jexec vnetjail ifconfig
+# jexec vnetjail netstat -rn
+# jexec vnetjail ping -c 3 10.0.0.1
+\end{shell}
+
+\begin{notebox}
+Имена интерфейсов внутри VNET могут отличаться, если вы создаёте
+несколько пар. Надёжнее фиксировать имя через \cmd{ifconfig
+epair create} и сразу переименовывать, либо использовать
+\cmd{vnet.interface} с точным именем.
+\end{notebox}
+
+\section{NAT для VNET}
+
+Пока jail находится в сети \cmd{10.0.0.0/24}, он видит только
+хост. Чтобы выпустить его в интернет, включим NAT через pf.
+
+Создадим \file{/etc/pf.conf}:
+
+\begin{code}[language=sh]
+ext_if = "vtnet0"
+jail_net = "10.0.0.0/24"
+
+set skip on lo0
+nat on $ext_if from $jail_net to any -> ($ext_if)
+
+pass out quick all
+\end{code}
+
+Включим и запустим:
+
+\begin{shell}[language=bash]
+# sysrc pf_enable="YES"
+# service pf start
+# pfctl -f /etc/pf.conf
+# pfctl -s nat
+\end{shell}
+
+Теперь внутри jail должен работать выход наружу:
+
+\begin{shell}[language=bash]
+# jexec vnetjail ping -c 3 1.1.1.1
+# jexec vnetjail fetch -qo - http://example.com | head -3
+\end{shell}
+
+Если ping работает, а DNS нет, проверьте \file{resolv.conf}
+внутри jail. В VNET этот файл не копируется автоматически.
+
+\section{Проброс портов}
+
+Чтобы опубликовать службу из VNET-jail наружу, добавьте правило
+перенаправления. Для HTTP на адрес \cmd{10.0.0.2}:
+
+\begin{code}[language=sh]
+rdr pass on $ext_if inet proto tcp to port 80 -> 10.0.0.2 port 80
+\end{code}
+
+Не забудьте разрешить прохождение пакетов:
+
+\begin{code}[language=sh]
+pass in on $ext_if inet proto tcp to 10.0.0.2 port 80
+pass out quick all
+\end{code}
+
+Проверка с другой машины:
+
+\begin{shell}[language=bash]
+$ curl -I http://192.168.122.50/
+\end{shell}
+
+Здесь \cmd{192.168.122.50}~--- адрес хоста, а не jail.
+
+\section{Мост вместо NAT}
+
+Иногда нужен не NAT, а прямое подключение джейлов к локальной сети.
+Тогда создают мост и добавляют в него физический интерфейс и
+сторону epair:
+
+\begin{shell}[language=bash]
+# ifconfig bridge0 create
+# ifconfig bridge0 addm vtnet0 addm epair0a up
+# sysrc cloned_interfaces+="bridge0"
+# sysrc ifconfig_bridge0="addm vtnet0 addm epair0a up"
+\end{shell}
+
+В этом режиме jail получает адрес из той же подсети, что и хост,
+и становится полноценным участником сети. Плюс~--- простота
+доступа; минус~--- jail виден снаружи напрямую, а настройка
+моста на беспроводных интерфейсах часто невозможна.
+
+\begin{warnbox}
+Мост с физическим интерфейсом может разорвать сетевое соединение
+хоста, если вы ошиблись с адресами. Работайте через консоль
+виртуальной машины, а не только по SSH.
+\end{warnbox}
+
+\section{IPv6}
+
+Jail поддерживает IPv6. В общем стеке достаточно добавить адрес
+и параметр \cmd{ip6.addr}:
+
+\begin{code}[language=jailconf]
+ip6.addr = "2001:db8::10";
+\end{code}
+
+В VNET настройка IPv6 выполняется внутри jail так же, как на
+обычной машине. Помните, что провайдеры и локальные сети
+поддерживают IPv6 по-разному; для учебного стенда проще
+ограничиться IPv4.
+
+\begin{labbox}{Два джейла и NAT}
+\begin{enumerate}
+  \item Создайте два jail: \cmd{web} с адресом
+        \cmd{192.168.122.110} и \cmd{db} с адресом
+        \cmd{192.168.122.111}. Используйте общий сетевой стек.
+  \item В \cmd{web} установите nginx и привяжите его к своему
+        адресу. В \cmd{db} установите \cmd{postgresql16-server}.
+  \item Проверьте, что \cmd{web} не может подключиться к порту
+        PostgreSQL, если в \cmd{db} он слушает только
+        \cmd{127.0.0.1}. Затем разрешите прослушивание адреса
+        \cmd{192.168.122.111} и повторите проверку.
+  \item Создайте третий jail \cmd{vnet1} с VNET и адресом
+        \cmd{10.0.0.2}. Настройте NAT через pf и проверьте
+        выход в интернет.
+  \item Сравните: в каком режиме проще добавить правило файрвола,
+        а в каком~--- быстрее запустить службу?
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item В общем стеке jail использует сеть хоста и назначенные
+        ему адреса-алиасы.
+  \item VNET даёт jail собственные интерфейсы, маршруты,
+        loopback и файрвол.
+  \item Для VNET нужна пара epair и шлюз на стороне хоста;
+        выход наружу обычно настраивают через NAT.
+  \item Проброс портов и мост решают разные задачи: первый
+        скрывает внутреннюю сеть, второй делает её частью
+        внешней.
+  \item Проблемы с сетью почти всегда сводятся к адресу,
+        маршруту или DNS.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Почему в общем стеке два jail не могут слушать один и тот
+        же порт на \cmd{0.0.0.0}?
+  \item Из каких двух интерфейсов состоит epair и где живёт
+        каждый конец?
+  \item Зачем для VNET включать \cmd{gateway\_enable}?
+  \item Чем NAT отличается от моста с точки зрения видимости jail
+        в сети?
+  \item Где внутри jail задаётся маршрут по умолчанию в режиме
+        VNET?
+\end{selfcheck}

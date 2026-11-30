@@ -1,0 +1,279 @@
+\chapter{bhyve: виртуализация во FreeBSD}
+
+\section{Зачем bhyve, если есть jail}
+
+Jail запускает только FreeBSD и делит ядро с хостом. Если нужно
+запустить Linux, OpenBSD или Windows, а также получить полноценную
+границу безопасности, нужен гипервизор. Во FreeBSD для этого есть
+bhyve~--- родной гипервизор, появившийся в 2011 году и вошедший
+в базовую систему.
+
+bhyve использует аппаратную виртуализацию (VT-x/AMD-V) и работает
+с драйверами virtio. Он не эмулирует старые устройства без
+необходимости, поэтому сравнительно лёгок, но требует современного
+процессора и внимательной настройки.
+
+\begin{defbox}[title={Определение: bhyve}]
+\textbf{bhyve}~--- гипервизор FreeBSD для аппаратной виртуализации
+на x86-системах. Запускает гостевые ОС с собственным ядром,
+используя модуль ядра \cmd{vmm} и устройства virtio.
+\end{defbox}
+
+\section{Требования и проверка}
+
+Нужны:
+
+\begin{itemize}
+  \item процессор с VT-x (Intel) или AMD-V (AMD) и включённой
+        поддержкой в BIOS/UEFI;
+  \item FreeBSD 13 или новее (в 14.x bhyve заметно удобнее);
+  \item модуль \cmd{vmm}, загруженный в ядро;
+  \item достаточно памяти: каждому гостю нужен собственный объём.
+\end{itemize}
+
+Проверим поддержку:
+
+\begin{shell}[language=bash]
+# sysctl kern.vmx
+# kldload vmm
+# kldstat | grep vmm
+# ls -l /dev/vmm
+\end{shell}
+
+Если \cmd{kldload vmm} завершается ошибкой, скорее всего,
+виртуализация отключена в прошивке или вы работаете внутри
+виртуальной машины без вложенной виртуализации.
+
+\begin{shell}[language=bash]
+# sysrc kld_list+="vmm if_tap"
+# sysctl net.link.tap.up_on_open=1
+\end{shell}
+
+Модуль \cmd{if\_tap} нужен для сетевых интерфейсов, через которые
+гость подключается к мосту.
+
+\section{Первый запуск вручную}
+
+Создадим разреженный диск и запустим установку Debian с ISO.
+
+\begin{shell}[language=bash]
+# mkdir -p /vm
+# truncate -s 20G /vm/debian.img
+# ifconfig tap0 create
+# ifconfig bridge0 create
+# ifconfig bridge0 addm vtnet0 addm tap0 up
+\end{shell}
+
+Команда запуска:
+
+\begin{shell}[language=sh]
+bhyve -A -H -P \
+  -s 0:0,hostbridge \
+  -s 1:0,lpc \
+  -s 2:0,virtio-net,tap0 \
+  -s 3:0,ahci-cd,/vm/debian-12.iso \
+  -s 4:0,virtio-blk,/vm/debian.img \
+  -c 2 -m 2G \
+  -l com1,stdio \
+  debian
+\end{shell}
+
+Разберём параметры:
+
+\begin{description}[style=nextline]
+  \item[\texttt{-A}] Генерировать ACPI-таблицы.
+  \item[\texttt{-H}] Не создавать таблицу HPET.
+  \item[\texttt{-P}] Использовать модель процессора host.
+  \item[\texttt{-s 0:0,hostbridge}] Корневой PCI-мост.
+  \item[\texttt{-s 1:0,lpc}] Контроллер LPC.
+  \item[\texttt{-s 2:0,virtio-net,tap0}] Сетевая карта virtio
+        на интерфейсе tap0.
+  \item[\texttt{-s 3:0,ahci-cd}] CD-ROM с ISO. Слот 3 идёт раньше
+        слота 4, поэтому загрузка начнётся с установочного диска.
+  \item[\texttt{-s 4:0,virtio-blk}] Диск гостя.
+  \item[\texttt{-c 2 -m 2G}] Два виртуальных процессора и 2~ГБ
+        памяти.
+  \item[\texttt{-l com1,stdio}] Последовательная консоль в текущем
+        терминале.
+  \item[\texttt{debian}] Имя виртуальной машины.
+\end{description}
+
+После установки замените слот CD на диск или измените порядок
+загрузки. Проще всего запускать без \cmd{ahci-cd}, когда установка
+закончена.
+
+\begin{warnbox}
+Не запускайте две машины с одним и тем же именем и одним и тем же
+диском. bhyve не блокирует такое использование на уровне файла,
+и два процесса могут испортить файловую систему гостя.
+\end{warnbox}
+
+\section{vm-bhyve: удобная обёртка}
+
+Ручной запуск хорош для понимания, но неудобен для повседневной
+работы. \cmd{vm-bhyve}~--- популярная надстройка, которая хранит
+конфигурации, управляет дисками и сетями.
+
+Установка:
+
+\begin{shell}[language=bash]
+# pkg install -y vm-bhyve
+# zfs create -o mountpoint=/vm zroot/vm
+# sysrc vm_enable="YES"
+# sysrc vm_dir="zfs:zroot/vm"
+# vm init
+# vm switch create public
+# vm switch add public vtnet0
+\end{shell}
+
+Загрузим ISO и установим гостя:
+
+\begin{shell}[language=bash]
+# vm iso https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/debian-12.9.0-amd64-netinst.iso
+# vm install -f debian12 debian-12.9.0-amd64-netinst.iso
+# vm list
+# vm console debian12
+\end{shell}
+
+Флаг \cmd{-f} означает установку с нуля: vm-bhyve создаст диск
+и запустит гостя с ISO. После завершения установки:
+
+\begin{shell}[language=bash]
+# vm stop debian12
+# vm start debian12
+# vm console debian12
+\end{shell}
+
+Основные команды:
+
+\begin{shell}[language=bash]
+# vm list
+# vm info debian12
+# vm start debian12
+# vm stop debian12
+# vm destroy debian12
+# vm switch list
+# vm switch add public vtnet0
+\end{shell}
+
+\section{Сеть}
+
+В ручном режиме мы подключили tap0 к bridge0, а bridge0~---
+к физическому интерфейсу. Это режим моста: гость получает адрес
+из той же сети, что и хост, и виден снаружи.
+
+Если нужен NAT, настройте pf:
+
+\begin{code}[language=sh]
+ext_if = "vtnet0"
+guest_net = "192.168.122.0/24"
+
+nat on $ext_if from $guest_net to any -> ($ext_if)
+pass out quick all
+\end{code}
+
+Для vm-bhyve сеть описывается в конфигурации гостя. Простейший
+вариант~--- использовать коммутатор \cmd{public}, созданный выше.
+Более сложные схемы (несколько коммутаторов, VLAN, NAT) требуют
+отдельного чтения документации vm-bhyve.
+
+\begin{tipbox}
+Проверьте сеть гостя изнутри: \cmd{ip addr}, \cmd{ip route},
+\cmd{ping 1.1.1.1}, \cmd{ping debian.org}. Если адрес есть,
+а DNS нет~--- проблема в \file{/etc/resolv.conf} гостя.
+\end{tipbox}
+
+\section{UEFI и графика}
+
+Старые версии bhyve загружали гостей через BIOS. Современные
+системы, особенно Windows и некоторые Linux-дистрибутивы, удобнее
+загружать через UEFI. Для этого нужна прошивка, например
+\cmd{edk2-bhyve}:
+
+\begin{shell}[language=bash]
+# pkg install -y edk2-bhyve
+# vm install -f -u debian12 debian-12.iso
+\end{shell}
+
+Флаг \cmd{-u} включает UEFI. Для графической консоли в конфигурации
+гостя задают:
+
+\begin{code}[language=sh]
+graphics="yes"
+graphics_port="5900"
+graphics_wait="yes"
+xhci_mouse="yes"
+\end{code}
+
+После запуска подключайтесь VNC-клиентом к \cmd{127.0.0.1:5900}.
+Не открывайте VNC в интернет без пароля и шифрования.
+
+\section{Jail или bhyve}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X X@{}}
+\toprule
+\textbf{Критерий} & \textbf{Jail} & \textbf{bhyve} \\
+\midrule
+Гостевая ОС & FreeBSD & любая x86 \\
+Своё ядро & нет & да \\
+Память & десятки МБ & минимум 512--1024~МБ \\
+Запуск & секунды & десятки секунд \\
+Изоляция & средняя & сильная \\
+Сеть & общий стек или VNET & tap + мост/NAT \\
+Типичная роль & службы FreeBSD & чужие ОС, тесты, песочница \\
+\bottomrule
+\end{tabularx}
+\caption{Jail и bhyve: что выбирать}
+\label{tab:jail-bhyve}
+\end{table}
+
+Практическое правило: если приложение работает во FreeBSD и не
+требует отдельного ядра~--- jail. Если нужна другая ОС или
+жёсткая граница~--- bhyve.
+
+\begin{labbox}{Гость в bhyve}
+\begin{enumerate}
+  \item Проверьте поддержку виртуализации и загрузите модуль
+        \cmd{vmm}.
+  \item Установите \cmd{vm-bhyve}, создайте пул \cmd{zroot/vm}
+        и коммутатор \cmd{public}.
+  \item Загрузите ISO Debian или Alpine и установите гостя
+        командой \cmd{vm install -f}.
+  \item Настройте в госте сеть, проверьте выход в интернет
+        и доступ по SSH с хоста.
+  \item Остановите и запустите гостя. Убедитесь, что диск
+        сохранил данные.
+  \item Сравните время запуска и потребление памяти с jail
+        из главы~\ref{ch:first-jail}.
+\end{enumerate}
+
+Дополнительно: попробуйте загрузить гостя через UEFI и VNC.
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item bhyve~--- родной гипервизор FreeBSD с аппаратной
+        виртуализацией и virtio-устройствами.
+  \item Для запуска нужны VT-x/AMD-V, модуль \cmd{vmm}
+        и интерфейсы tap для сети.
+  \item vm-bhyve упрощает установку, хранение конфигураций
+        и управление жизненным циклом.
+  \item Гость bhyve получает собственное ядро и может работать
+        с другой операционной системой.
+  \item Jail легче и быстрее, bhyve~--- универсальнее и сильнее
+        изолирует.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Зачем bhyve нужен модуль \cmd{if\_tap}?
+  \item Чем режим моста отличается от NAT для гостя?
+  \item Почему для установки с ISO CD-ROM ставят в слот с меньшим
+        номером?
+  \item В каких случаях jail не подойдёт и нужен bhyve?
+  \item Что произойдёт, если запустить две машины с одним диском?
+\end{selfcheck}

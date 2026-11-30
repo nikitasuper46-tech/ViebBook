@@ -1,0 +1,113 @@
+\chapter{Что читать дальше}
+
+\section{Официальная документация}
+
+\begin{description}[style=nextline]
+  \item[FreeBSD Handbook] Основной справочник по системе,
+        включая главы о jail, ZFS и виртуализации:
+        \url{https://docs.freebsd.org/en/books/handbook/}.
+  \item[man-страницы FreeBSD] \cmd{man jail}, \cmd{man jail.conf},
+        \cmd{man jexec}, \cmd{man bhyve}, \cmd{man pf.conf}.
+        Самый точный источник по синтаксису.
+  \item[KVM] Документация и вики проекта:
+        \url{https://www.linux-kvm.org/}.
+  \item[QEMU] Руководство и описание устройств:
+        \url{https://www.qemu.org/docs/master/}.
+  \item[libvirt] Документация, формат XML и API:
+        \url{https://libvirt.org/docs.html}.
+  \item[LXC] Документация и шаблоны:
+        \url{https://linuxcontainers.org/lxc/}.
+  \item[LXD] Руководство пользователя:
+        \url{https://documentation.ubuntu.com/lxd/}.
+  \item[Incus] Документация форка:
+        \url{https://linuxcontainers.org/incus/}.
+  \item[Docker Docs] Основная документация Docker:
+        \url{https://docs.docker.com/}.
+  \item[Dockerfile reference] Справочник по инструкциям:
+        \url{https://docs.docker.com/reference/dockerfile/}.
+  \item[Compose file reference] Описание формата Compose:
+        \url{https://docs.docker.com/compose/compose-file/}.
+  \item[Docker Build] BuildKit, кэш и мультиархитектурная
+        сборка: \url{https://docs.docker.com/build/}.
+  \item[Docker Security] Рекомендации по безопасности:
+        \url{https://docs.docker.com/engine/security/}.
+  \item[OCI] Спецификации образов и рантаймов:
+        \url{https://opencontainers.org/}.
+\end{description}
+
+\begin{tipbox}
+Документация меняется вместе с версиями. Если команда из книги
+не работает, первым делом смотрите \cmd{man} и \cmd{--help}
+для вашей версии, а уже потом~--- статьи в интернете.
+\end{tipbox}
+
+\section{Книги}
+
+\begin{itemize}
+  \item Michael W. Lucas. \emph{FreeBSD Mastery: Jails}. Подробное
+        практическое руководство по джейлам, шаблонам и
+        эксплуатации.
+  \item Michael W. Lucas, Allan Jude. \emph{FreeBSD Mastery:
+        ZFS}. Если вы планируете использовать ZFS для джейлов
+        и виртуальных машин.
+  \item Michael W. Lucas. \emph{FreeBSD Mastery: Storage
+        Essentials}. Основы дисков, разделов и файловых систем.
+  \item Nigel Poulton. \emph{Docker Deep Dive}. Практическое
+        введение в Docker, образы, сети и Compose.
+  \item Документация Red Hat по контейнерам и SELinux~---
+        хороший источник по мандатному контролю доступа.
+\end{itemize}
+
+\section{Практика}
+
+Лучший способ закрепить материал~--- повторить лабораторные
+работы на своей машине и усложнить их.
+
+\begin{enumerate}
+  \item Поднимите два jail с разными сайтами и общим nginx
+        как обратным прокси.
+  \item Настройте VNET-jail с собственным pf и опубликуйте
+        службу через NAT.
+  \item Создайте KVM-машину с cloud-init и автоматическим
+        развёртыванием приложения.
+  \item Настройте живое резервное копирование домена и
+        проверьте восстановление.
+  \item Запустите LXC-контейнер без root и ограничьте ему
+        память и CPU.
+  \item Соберите LXD-кластер из двух-трёх узлов, если есть
+        ресурсы.
+  \item Соберите Docker-образ, опубликуйте его в локальном
+        реестре и запустите на другой машине.
+  \item Сравните потребление памяти и время запуска всех
+        четырёх подходов на одной задаче.
+  \item Напишите скрипт, который создаёт и удаляет тестовое
+        окружение одной командой.
+\end{enumerate}
+
+\section{Полезные привычки}
+
+\begin{itemize}
+  \item Храните конфигурации в Git и пишите осмысленные
+        сообщения коммитов.
+  \item Перед изменениями делайте снимок или резервную копию.
+  \item Документируйте адреса, имена и назначение каждого
+        окружения.
+  \item Проверяйте обновления безопасности и подписывайтесь
+        на рассылки проектов.
+  \item Не оставляйте \enquote{временные} правила файрвола
+        и тестовые пароли.
+  \item Раз в квартал пересматривайте, какие окружения
+        действительно нужны.
+\end{itemize}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Официальная документация и \cmd{man}~--- главные
+        источники истины.
+  \item Книги Майкла Лукаса полезны для углубления в FreeBSD,
+        ZFS и jails, а Nigel Poulton~--- для Docker.
+  \item Практика на собственном стенде важнее чтения.
+  \item Дисциплина резервного копирования и документирования
+        отличает учебный эксперимент от эксплуатации.
+\end{itemize}
+\end{summarybox}

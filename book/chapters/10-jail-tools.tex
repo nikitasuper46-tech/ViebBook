@@ -1,0 +1,220 @@
+\chapter{Управление джейлами: Bastille и другие}
+
+\section{Зачем нужны инструменты}
+
+Вручную управлять одним-двумя джейлами несложно. Когда их десятки,
+появляются задачи, которые хочется автоматизировать:
+
+\begin{itemize}
+  \item создание нового jail из шаблона за одну команду;
+  \item хранение списка джейлов и их параметров;
+  \item выполнение команд внутри jail без ручного \cmd{jexec};
+  \item снимки, клоны, обновления и удаление;
+  \item шаблоны конфигурации для типовых ролей (веб, база, DNS).
+\end{itemize}
+
+Во FreeBSD есть несколько популярных надстроек. Все они используют
+один и тот же механизм ядра, поэтому не заменяют понимание jail,
+а лишь упрощают работу.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+\textbf{Инструмент} & \textbf{Формат} & \textbf{Когда использовать} \\
+\midrule
+Bastille & пакет & простые шаблоны, активная разработка \\
+iocage & пакет & ZFS-снимки, гибкие свойства \\
+ezjail & пакет & старые системы, проверенная база \\
+CBSD & пакет & большие фермы, виртуализация и jails \\
+Скрипты & свои & узкая задача, полный контроль \\
+\bottomrule
+\end{tabularx}
+\caption{Инструменты управления джейлами}
+\label{tab:jail-tools}
+\end{table}
+
+\section{Bastille}
+
+Bastille~--- один из самых простых инструментов для начала. Он
+умеет создавать джейлы из шаблонов, выполнять команды и управлять
+жизненным циклом.
+
+Установка:
+
+\begin{shell}[language=bash]
+# pkg install -y bastille
+# bastille bootstrap 14.5-RELEASE
+\end{shell}
+
+Команда \cmd{bastille bootstrap} загружает базовую систему указанного
+релиза и создаёт шаблон. Это занимает несколько минут и требует
+места на диске.
+
+Создадим jail:
+
+\begin{shell}[language=bash]
+# bastille create www 14.5-RELEASE 192.168.122.130 vtnet0
+\end{shell}
+
+Аргументы: имя, релиз, IP-адрес и интерфейс. Bastille сам добавит
+алиас, создаст конфигурацию и запустит jail.
+
+Основные команды:
+
+\begin{shell}[language=bash]
+# bastille list
+# bastille console www
+# bastille cmd www pkg install -y nginx
+# bastille cmd www sysrc nginx_enable=YES
+# bastille cmd www service nginx start
+# bastille stop www
+# bastille start www
+# bastille destroy www
+\end{shell}
+
+\begin{tipbox}
+\cmd{bastille cmd} удобен для автоматизации: команда выполняется
+внутри jail, а результат возвращается в текущий терминал. Это
+позволяет писать обычные shell-скрипты, не открывая интерактивную
+консоль.
+\end{tipbox}
+
+Bastille поддерживает шаблоны~\cmd{bastille template}. Шаблон
+описывает набор пакетов, файлов и команд для типовой роли.
+Например, шаблон веб-сервера может сразу поставить nginx,
+настроить конфигурацию и включить службу. Синтаксис шаблонов
+меняется между версиями, поэтому сверяйтесь с документацией
+проекта.
+
+\section{Существующие системы с iocage и ezjail}
+
+В установках с iocage каждый jail хранится в отдельном наборе
+данных ZFS. Для инвентаризации используйте \cmd{iocage list}
+и \cmd{iocage get all <имя>}. Перед обновлением сверьте доступные
+релизы и настройки пула через \cmd{zpool list}.
+
+В установках с ezjail конфигурации и данные часто находятся
+в \file{/usr/jails}. Список окружений выводит
+\cmd{ezjail-admin list}. При переносе проверьте, какие файловые
+системы и службы используют общие шаблоны, и сохраните их
+вместе с конфигурацией каждого jail.
+
+\section{CBSD}
+
+CBSD~--- тяжёлый, но очень функциональный инструмент. Он умеет
+не только jails, но и bhyve, управление сетями, шаблоны, API
+и централизованное развёртывание. Для одной учебной машины он
+избыточен, для фермы из сотен окружений~--- оправдан.
+
+\begin{shell}[language=bash]
+# pkg install -y cbsd
+# cbsd initenv
+# cbsd jcreate jname=www
+# cbsd jls
+# cbsd jexec jname=www
+# cbsd jstop jname=www
+# cbsd jremove jname=www
+\end{shell}
+
+CBSD требует внимательного чтения документации и понимания
+собственной модели каталогов. Не начинайте с него.
+
+\section{Собственный сценарий}
+
+Иногда инструмент не нужен: хватает небольшого shell-скрипта
+поверх \file{/etc/jail.conf}. Например, создание нового jail
+из клона:
+
+\begin{code}[language=sh]
+#!/bin/sh
+set -eu
+
+name="$1"
+addr="$2"
+
+zfs clone zroot/jails/base@14.5-clean "zroot/jails/$name"
+zfs set mountpoint="/jails/$name" "zroot/jails/$name"
+
+cat >> /etc/jail.conf <<EOF
+
+$name {
+    host.hostname = "$name.lab";
+    path = "/jails/$name";
+    ip4.addr = "$addr";
+    interface = "vtnet0";
+    mount.devfs;
+}
+EOF
+
+ifconfig vtnet0 alias "$addr/24"
+service jail start "$name"
+\end{code}
+
+Такой скрипт полезен как учебный пример, но для эксплуатации
+лучше использовать инструмент с обработкой ошибок, блокировками
+и журналированием.
+
+\begin{warnbox}
+Скрипт, который правит \file{/etc/jail.conf} через \cmd{cat >>},
+не умеет удалять блоки и не проверяет дубликаты. При повторном
+запуске конфигурация станет некорректной. Для реальной работы
+храните параметры в отдельном каталоге и генерируйте конфигурацию
+целиком.
+\end{warnbox}
+
+\section{Как выбирать}
+
+\begin{enumerate}
+  \item Нужен минимальный порог входа~--- Bastille.
+  \item Нужны ZFS-снимки и тонкая настройка свойств~--- iocage.
+  \item Система уже использует ezjail~--- не ломайте работающее
+        без причины.
+  \item Нужны сотни окружений и централизованное управление~---
+        CBSD или собственные скрипты с системой конфигурации.
+  \item Учебная задача~--- начните с ручного \file{jail.conf},
+        затем попробуйте Bastille.
+\end{enumerate}
+
+\begin{labbox}{Bastille: создание и удаление}
+\begin{enumerate}
+  \item Установите Bastille и выполните \cmd{bastille bootstrap
+        14.5-RELEASE}.
+  \item Создайте jail \cmd{web} с адресом \cmd{192.168.122.130}.
+  \item Войдите в консоль, установите nginx и запустите службу.
+  \item Не выходя из консоли, проверьте \cmd{hostname} и
+        \cmd{ifconfig}.
+  \item С хоста выполните \cmd{bastille cmd web service nginx status}.
+  \item Остановите и запустите jail. Убедитесь, что nginx
+        поднимается автоматически.
+  \item Удалите jail и проверьте, что адрес освобождён.
+\end{enumerate}
+
+Сравните количество команд с ручным созданием из главы~\ref{ch:first-jail}.
+В чём инструмент сэкономил время, а в чём вы потеряли контроль?
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Надстройки над jail автоматизируют создание, запуск
+        и обслуживание окружений.
+  \item Bastille~--- простой старт; iocage~--- ZFS-свойства
+        и снимки; ezjail~--- исторический стандарт; CBSD~---
+        большие фермы.
+  \item Все инструменты используют один механизм ядра, поэтому
+        понимание jail остаётся обязательным.
+  \item Собственный скрипт допустим для узкой задачи, но требует
+        аккуратной обработки ошибок.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Какие задачи берут на себя надстройки над jail?
+  \item Чем \cmd{bastille cmd} удобнее интерактивной консоли?
+  \item Почему iocage требует активировать пул ZFS?
+  \item В чём риск самодельного скрипта, дописывающего
+        \file{jail.conf}?
+  \item Какой инструмент вы выберете для учебного стенда и почему?
+\end{selfcheck}

@@ -1,0 +1,270 @@
+\chapter{Сети и хранилища libvirt}
+\label{ch:libvirt-net-storage}
+
+\section{Сеть по умолчанию}
+
+После установки libvirt обычно создаёт сеть \cmd{default}.
+Это NAT-сеть с адресом \cmd{192.168.122.1/24} и встроенным
+DHCP-сервером.
+
+\begin{shell}[language=bash]
+$ virsh net-list --all
+ Name      State    Autostart   Persistent
+--------------------------------------------
+ default   active   yes         yes
+
+$ virsh net-dumpxml default
+<network>
+  <name>default</name>
+  <forward mode='nat'/>
+  <bridge name='virbr0' stp='on' delay='0'/>
+  <ip address='192.168.122.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='192.168.122.2' end='192.168.122.254'/>
+    </dhcp>
+  </ip>
+</network>
+\end{shell}
+
+Гости получают адреса из диапазона, выходят в интернет через
+NAT и не видны снаружи, пока не настроен проброс портов.
+Хост видит гостей по адресам \cmd{192.168.122.x}.
+
+\begin{description}[style=nextline]
+  \item[\texttt{virsh net-start}] Запустить сеть.
+  \item[\texttt{virsh net-destroy}] Остановить сеть (не удалить).
+  \item[\texttt{virsh net-autostart}] Включить автозапуск.
+  \item[\texttt{virsh net-edit}] Изменить XML.
+  \item[\texttt{virsh net-define}] Определить сеть из файла.
+  \item[\texttt{virsh net-undefine}] Удалить определение.
+\end{description}
+
+\section{Изолированная сеть}
+
+Иногда нужно, чтобы машины общались только друг с другом и
+не имели выхода наружу. Создадим сеть без \cmd{forward}:
+
+\begin{xmlcode}[language=xml]
+<network>
+  <name>labnet</name>
+  <bridge name='virbr-lab' stp='on' delay='0'/>
+  <ip address='192.168.150.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='192.168.150.10' end='192.168.150.50'/>
+    </dhcp>
+  </ip>
+</network>
+\end{xmlcode}
+
+\begin{shell}[language=bash]
+$ virsh net-define labnet.xml
+$ virsh net-start labnet
+$ virsh net-autostart labnet
+$ virsh net-list --all
+\end{shell}
+
+Теперь можно подключить к \cmd{labnet} несколько доменов
+и проверить, что они видят друг друга, но не видят интернет.
+
+\section{Мост в локальную сеть}
+
+Если гость должен быть полноценным участником локальной сети,
+используют мост. Сначала создайте мост на хосте, например через
+netplan в Ubuntu:
+
+\begin{yaml}[language=yaml]
+network:
+  version: 2
+  ethernets:
+    enp1s0:
+      dhcp4: false
+  bridges:
+    br0:
+      interfaces: [enp1s0]
+      dhcp4: true
+\end{yaml}
+
+Затем опишите сеть libvirt:
+
+\begin{xmlcode}[language=xml]
+<network>
+  <name>br-lan</name>
+  <forward mode='bridge'/>
+  <bridge name='br0'/>
+</network>
+\end{xmlcode}
+
+\begin{warnbox}
+Перевод физического интерфейса в мост может разорвать сетевое
+соединение хоста. Настройку выполняйте через консоль, а не
+только по SSH, и имейте план отката.
+\end{warnbox}
+
+\section{macvtap}
+
+Режим \cmd{macvtap} позволяет подключить гостя к физическому
+интерфейсу без моста. В XML это выглядит так:
+
+\begin{xmlcode}[language=xml]
+<interface type='direct'>
+  <source dev='enp1s0' mode='bridge'/>
+  <model type='virtio'/>
+</interface>
+\end{xmlcode}
+
+Гость получит адрес из внешней сети. Ограничение: хост и гость
+часто не могут общаться друг с другом напрямую через тот же
+интерфейс. Для учебного стенда проще мост или NAT.
+
+\section{Проброс портов в NAT}
+
+libvirt не управляет пробросом портов. Это делается средствами
+файрвола хоста. Для сети \cmd{default} и гостя
+\cmd{192.168.122.10} с веб-сервером на порту 80:
+
+\begin{shell}[language=bash]
+$ sudo sysctl -w net.ipv4.ip_forward=1
+$ sudo iptables -t nat -A PREROUTING \
+    -p tcp --dport 8080 -j DNAT --to-destination 192.168.122.10:80
+$ sudo iptables -A FORWARD -p tcp -d 192.168.122.10 --dport 80 -j ACCEPT
+\end{shell}
+
+Теперь \cmd{http://host:8080} ведёт на веб-сервер гостя.
+Правила iptables не сохраняются после перезагрузки; используйте
+\cmd{iptables-save} или настройки firewalld/nftables.
+
+\begin{tipbox}
+В firewalld проброс делается одной командой:
+
+\begin{shell}[language=bash]
+$ sudo firewall-cmd --add-forward-port=port=8080:proto=tcp:toport=80:toaddr=192.168.122.10 --permanent
+$ sudo firewall-cmd --reload
+\end{shell}
+\end{tipbox}
+
+\section{Пулы хранения}
+
+Пул~--- это место, где libvirt хранит образы. Типы пулов:
+
+\begin{description}[style=nextline]
+  \item[dir] Обычный каталог. Самый простой и универсальный.
+  \item[logical] Тома LVM. Удобны для снимков и производительности.
+  \item[zfs] Набор данных ZFS. Даёт снимки и клоны.
+  \item[netfs] Сетевой каталог NFS.
+  \item[iscsi] Блочные устройства по iSCSI.
+  \item[rbd] Образы Ceph RBD.
+\end{description}
+
+Основные команды:
+
+\begin{shell}[language=bash]
+$ virsh pool-list --all
+$ virsh pool-dumpxml default
+$ virsh pool-define-as data dir --target /var/lib/libvirt/images/data
+$ virsh pool-build data
+$ virsh pool-start data
+$ virsh pool-autostart data
+$ virsh vol-create-as data disk1.qcow2 20G --format qcow2
+$ virsh vol-list data
+$ virsh vol-info --pool data disk1.qcow2
+\end{shell}
+
+Флаг \cmd{pool-build} создаёт каталог или метаданные, если их нет.
+Без \cmd{pool-start} пул определён, но не активен.
+
+\section{Примеры пулов}
+
+Пул на основе LVM:
+
+\begin{shell}[language=bash]
+$ virsh pool-define-as vgpool logical \
+    --source-name vg0 --target /dev/vg0
+$ virsh pool-build vgpool
+$ virsh pool-start vgpool
+\end{shell}
+
+Пул ZFS:
+
+\begin{shell}[language=bash]
+$ virsh pool-define-as zfspool zfs --source-name zroot/vms
+$ virsh pool-start zfspool
+\end{shell}
+
+Пул NFS:
+
+\begin{shell}[language=bash]
+$ virsh pool-define-as nfs1 netfs \
+    --source-host 192.168.1.10 \
+    --source-path /export/vms \
+    --target /mnt/nfs-vms
+$ virsh pool-build nfs1
+$ virsh pool-start nfs1
+\end{shell}
+
+\begin{notebox}
+Для NFS и LVM нужны права root и настроенные службы. Ошибки
+монтирования обычно видны в \cmd{journalctl -u libvirtd}
+и в \file{/var/log/libvirt/}.
+\end{notebox}
+
+\section{Права и метки безопасности}
+
+libvirt запускает QEMU от пользователя \cmd{libvirt-qemu} (в Debian
+и Ubuntu). Файлы образов должны быть ему доступны. На системах
+с SELinux или AppArmor дополнительно действуют метки.
+
+\begin{shell}[language=bash]
+$ ls -lZ /var/lib/libvirt/images/
+$ sudo -u libvirt-qemu test -r /var/lib/libvirt/images/demo.qcow2 && echo ok
+\end{shell}
+
+Проще всего хранить образы в стандартном каталоге
+\file{/var/lib/libvirt/images}: для него правила уже настроены.
+Если используете свой каталог, добавьте его в пул и проверьте
+метки.
+
+\begin{warnbox}
+Не отключайте AppArmor или SELinux \enquote{чтобы заработало}.
+Это ослабляет защиту всех машин на хосте. Настройте метку
+или переместите образ в разрешённый каталог.
+\end{warnbox}
+
+\begin{labbox}{Своя сеть и пул}
+\begin{enumerate}
+  \item Создайте изолированную сеть \cmd{labnet}
+        \cmd{192.168.150.0/24} без выхода наружу.
+  \item Создайте пул \cmd{labpool} типа \cmd{dir}
+        в \file{/var/lib/libvirt/images/lab}.
+  \item Создайте том \cmd{lab1.qcow2} на 8~ГБ.
+  \item Определите домен, подключённый к \cmd{labnet},
+        с диском из \cmd{labpool}.
+  \item Установите в нём систему и проверьте, что он видит
+        только соседей по сети.
+  \item Добавьте второго гостя и проверьте связь между ними
+        по ICMP, если она разрешена.
+  \item Удалите сеть и пул после эксперимента.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Сеть \cmd{default}~--- NAT с DHCP и адресом
+        \cmd{192.168.122.1}.
+  \item Изолированная сеть создаётся описанием без
+        \cmd{forward}.
+  \item Мост и macvtap подключают гостя к физической сети.
+  \item Проброс портов выполняется файрволом хоста, а не libvirt.
+  \item Пулы \cmd{dir}, \cmd{logical}, \cmd{zfs}, \cmd{netfs}
+        дают разные компромиссы по удобству и производительности.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Чем \cmd{net-destroy} отличается от \cmd{net-undefine}?
+  \item Как создать сеть без выхода в интернет?
+  \item Почему macvtap может мешать связи хоста и гостя?
+  \item Зачем нужен \cmd{pool-build}?
+  \item От какого пользователя работает QEMU в системном
+        подключении libvirt?
+\end{selfcheck}

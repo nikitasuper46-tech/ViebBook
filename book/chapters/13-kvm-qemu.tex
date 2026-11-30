@@ -1,0 +1,245 @@
+\chapter{KVM и QEMU: как это работает}
+
+\section{Два компонента одной системы}
+
+Виртуализация на Linux собрана из двух частей.
+
+\textbf{KVM}~--- модуль ядра, который использует аппаратные расширения
+процессора. Он создаёт виртуальные процессоры, управляет памятью
+гостя и переключает контекст между хостом и гостем. KVM не умеет
+эмулировать диски, сеть и видео: это не его задача.
+
+\textbf{QEMU}~--- программа в пользовательском пространстве. Она
+создаёт виртуальную машину, эмулирует устройства, обрабатывает
+ввод-вывод и предоставляет интерфейс управления. Без KVM QEMU
+работает в режиме полной эмуляции (TCG)~--- медленно, но на любой
+архитектуре. С KVM~--- быстро, но только на той же архитектуре,
+что и хост.
+
+\begin{defbox}[title={Определение: KVM}]
+\textbf{KVM} (Kernel-based Virtual Machine)~--- подсистема ядра Linux,
+превращающая его в гипервизор типа~1. Предоставляет устройство
+\file{/dev/kvm}, через которое QEMU создаёт виртуальные процессоры
+и гостевую память.
+\end{defbox}
+
+Фраза \enquote{запустить KVM} означает \enquote{запустить QEMU
+с ускорением KVM}. Именно эту связку мы и будем настраивать.
+
+\section{Аппаратные требования}
+
+Нужны расширения виртуализации:
+
+\begin{itemize}
+  \item Intel VT-x (флаг \cmd{vmx} в \file{/proc/cpuinfo});
+  \item AMD-V (флаг \cmd{svm});
+  \item поддержка вложенных страниц (EPT у Intel, NPT у AMD)~---
+        почти всегда есть на современных процессорах;
+  \item включённая виртуализация в BIOS/UEFI.
+\end{itemize}
+
+Проверка:
+
+\begin{shell}[language=bash]
+$ grep -m1 -o -E 'vmx|svm' /proc/cpuinfo
+vmx
+$ lsmod | grep kvm
+kvm_intel             380928  0
+kvm                  1146880  1 kvm_intel
+$ ls -l /dev/kvm
+crw-rw---- 1 root kvm 10, 232 Nov 27 10:00 /dev/kvm
+\end{shell}
+
+Если \file{/dev/kvm} отсутствует, проверьте модуль и прошивку:
+
+\begin{shell}[language=bash]
+$ sudo modprobe kvm_intel   # или kvm_amd
+$ dmesg | grep -i kvm | tail -5
+\end{shell}
+
+\begin{notebox}
+В облачных виртуальных машинах аппаратная виртуализация часто
+недоступна. Некоторые провайдеры предлагают \enquote{вложенную
+виртуализацию} как отдельную опцию. Без неё KVM не заработает,
+и останется только медленная эмуляция QEMU.
+\end{notebox}
+
+\section{Что происходит при запуске}
+
+Упрощённая последовательность:
+
+\begin{enumerate}
+  \item QEMU выделяет память под гостя и создаёт структуры
+        виртуальной машины.
+  \item Через \file{/dev/kvm} он просит ядро создать vCPU.
+  \item Гостевой код выполняется процессором в гостевом режиме.
+  \item При обращении к устройству или привилегированной
+        инструкции происходит выход (VM exit) в QEMU.
+  \item QEMU эмулирует устройство или передаёт данные через
+        virtio и возвращает управление гостю.
+\end{enumerate}
+
+Каждая виртуальная машина~--- это обычный процесс QEMU с потоками
+vCPU и потоками ввода-вывода. Поэтому \cmd{top} показывает нагрузку
+как на обычный процесс, а \cmd{ps} позволяет увидеть параметры
+запуска.
+
+\section{Установка инструментов}
+
+Для Ubuntu 24.04 и Debian 12 набор пакетов почти одинаков.
+
+\begin{shell}[language=bash]
+$ sudo apt update
+$ sudo apt install -y \
+    qemu-system-x86 qemu-utils \
+    libvirt-daemon-system libvirt-clients \
+    virtinst bridge-utils \
+    ovmf swtpm
+\end{shell}
+
+\begin{description}[style=nextline]
+  \item[qemu-system-x86] Исполняемый файл эмулятора для x86.
+  \item[qemu-utils] Утилиты для работы с образами дисков,
+        прежде всего \cmd{qemu-img}.
+  \item[libvirt-daemon-system] Демон \cmd{libvirtd} и системные
+        настройки.
+  \item[libvirt-clients] Клиент \cmd{virsh} и вспомогательные
+        программы.
+  \item[virtinst] Команда \cmd{virt-install} для создания машин.
+  \item[bridge-utils] Утилиты для сетевых мостов.
+  \item[ovmf] Прошивка UEFI для гостей.
+  \item[swtpm] Эмулятор TPM, нужен некоторым гостевым системам.
+\end{description}
+
+Добавьте пользователя в группы, чтобы работать без \cmd{sudo}:
+
+\begin{shell}[language=bash]
+$ sudo adduser "$USER" libvirt
+$ sudo adduser "$USER" kvm
+$ newgrp libvirt
+\end{shell}
+
+После повторного входа проверьте доступ:
+
+\begin{shell}[language=bash]
+$ virsh version
+$ virsh list --all
+$ ls -l /dev/kvm
+\end{shell}
+
+\begin{warnbox}
+Членство в группе \cmd{libvirt} даёт широкие права на управление
+виртуальными машинами, включая доступ к их дискам и консолям.
+Не добавляйте туда всех подряд на общем сервере.
+\end{warnbox}
+
+\section{Проверка готовности}
+
+Пакет \cmd{cpu-checker} содержит удобную команду \cmd{kvm-ok}:
+
+\begin{shell}[language=bash]
+$ sudo apt install -y cpu-checker
+$ kvm-ok
+INFO: /dev/kvm exists
+KVM acceleration can be used
+\end{shell}
+
+Проверим, что демон libvirt запущен:
+
+\begin{shell}[language=bash]
+$ systemctl status libvirtd --no-pager
+$ virsh net-list --all
+ Name      State    Autostart   Persistent
+--------------------------------------------
+ default   active   yes         yes
+\end{shell}
+
+Если сети \cmd{default} нет, она создаётся пакетом libvirt.
+Иногда требуется запустить её вручную:
+
+\begin{shell}[language=bash]
+$ sudo virsh net-start default
+$ sudo virsh net-autostart default
+\end{shell}
+
+\section{Производительность: что важно}
+
+Даже с KVM виртуальная машина может работать медленно, если
+использовать неудачные устройства.
+
+\begin{itemize}
+  \item \textbf{Диск.} virtio-blk или virtio-scsi вместо IDE
+        и SATA. Кэш \cmd{none} или \cmd{writeback} в зависимости
+        от требований к сохранности данных.
+  \item \textbf{Сеть.} virtio-net вместо эмуляции e1000.
+  \item \textbf{Процессор.} Модель \cmd{host} даёт гостю все
+        возможности хоста, но ограничивает миграцию между
+        разными процессорами.
+  \item \textbf{Память.} Huge pages и привязка к NUMA помогают
+        на больших нагрузках, но требуют опыта.
+  \item \textbf{Графика.} Для сервера обычно достаточно
+        последовательной консоли; эмуляция видеокарты тратит
+        ресурсы.
+\end{itemize}
+
+\begin{tipbox}
+Начните с virtio для диска и сети, \cmd{-cpu host} и
+\cmd{-machine q35}. Этого достаточно для большинства учебных
+и рабочих задач. Тонкую настройку отложите до появления
+измеримой проблемы.
+\end{tipbox}
+
+\section{Где здесь libvirt}
+
+QEMU можно запускать вручную, и мы это сделаем в следующей главе.
+Но у ручного запуска есть недостатки:
+
+\begin{itemize}
+  \item длинная командная строка, которую легко ошибиться;
+  \item нет единого списка машин;
+  \item нет автозапуска и управления службами;
+  \item сложно подключать хранилища и сети;
+  \item нет API для автоматизации.
+\end{itemize}
+
+libvirt решает эти задачи: хранит XML-описания, запускает QEMU
+от своего имени, управляет сетями и пулами хранения. \cmd{virsh}~---
+командный интерфейс к libvirt. Этому посвящены главы~\ref{ch:libvirt-virsh}--\ref{ch:virt-install}.
+
+\begin{labbox}{Подготовка хоста KVM}
+\begin{enumerate}
+  \item Проверьте флаги процессора и наличие \file{/dev/kvm}.
+  \item Установите пакеты QEMU, libvirt, virtinst и ovmf.
+  \item Добавьте пользователя в группы \cmd{libvirt} и \cmd{kvm},
+        перезайдите в систему.
+  \item Убедитесь, что \cmd{kvm-ok} сообщает об ускорении.
+  \item Запустите сеть \cmd{default} и проверьте её состояние.
+  \item Выполните \cmd{virsh version} и \cmd{virsh list --all}.
+\end{enumerate}
+
+Если \cmd{virsh} не подключается, проверьте службу
+\cmd{libvirtd} и права на сокет \file{/var/run/libvirt/libvirt-sock}.
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item KVM~--- модуль ядра, QEMU~--- эмулятор устройств и
+        управляющая программа.
+  \item Вместе они дают быструю аппаратную виртуализацию на Linux.
+  \item Нужны VT-x/AMD-V, включённые в прошивке, и устройство
+        \file{/dev/kvm}.
+  \item virtio-устройства и модель CPU \cmd{host} дают лучшую
+        производительность.
+  \item libvirt добавляет управление, автозапуск, сети и
+        хранилища; \cmd{virsh}~--- его командный интерфейс.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Зачем нужны и KVM, и QEMU? Что делает каждый?
+  \item Что произойдёт, если запустить QEMU без \cmd{-enable-kvm}?
+  \item Почему модель CPU \cmd{host} мешает живой миграции?
+  \item Как проверить, что пользователь имеет доступ к KVM?
+  \item Какие задачи берёт на себя libvirt?
+\end{selfcheck}

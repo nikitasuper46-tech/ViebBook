@@ -1,0 +1,308 @@
+\chapter{libvirt и virsh}
+\label{ch:libvirt-virsh}
+
+\section{Что такое libvirt}
+
+libvirt~--- это слой управления виртуализацией. Он не заменяет
+QEMU, а организует работу с ним: хранит описания машин, запускает
+процессы, следит за состоянием, управляет сетями и хранилищами,
+предоставляет API для программ.
+
+\begin{defbox}[title={Определение: домен libvirt}]
+\textbf{Домен} (\emph{domain})~--- виртуальная машина в терминологии
+libvirt. Домен описывается XML-документом и управляется демоном
+\cmd{libvirtd} через \cmd{virsh}, графические клиенты или API.
+\end{defbox}
+
+Слово \enquote{домен} здесь не имеет отношения к доменным именам.
+Это просто термин libvirt для виртуальной машины.
+
+\section{Архитектура}
+
+\begin{enumerate}
+  \item Демон \cmd{libvirtd} работает в системе и слушает сокет.
+  \item Клиент (\cmd{virsh}, virt-manager, программа на Python)
+        подключается к демону.
+  \item Демон читает XML-описание домена и запускает QEMU
+        с нужными параметрами.
+  \item Состояние и журналы доступны через API и файлы.
+\end{enumerate}
+
+Подключение задаётся URI. Основные варианты:
+
+\begin{description}[style=nextline]
+  \item[qemu:///system] Системный демон, машины работают от
+        пользователя \cmd{libvirt-qemu}. Требуются права
+        администратора для управления.
+  \item[qemu:///session] Сессионный демон от вашего пользователя.
+        Удобно для экспериментов, но сети и права ограничены.
+  \item[qemu+ssh://host/system] Удалённое подключение через SSH.
+\end{description}
+
+По умолчанию \cmd{virsh} использует системное подключение, если
+запущен от root, и сессионное~--- если от обычного пользователя.
+Явно указать подключение можно так:
+
+\begin{shell}[language=bash]
+$ virsh -c qemu:///system list --all
+$ virsh -c qemu:///session list --all
+\end{shell}
+
+\section{Первые команды}
+
+\begin{shell}[language=bash]
+$ virsh list
+ Id   Name   State
+--------------------
+
+$ virsh list --all
+ Id   Name   State
+--------------------
+ -    demo   shut off
+
+$ virsh dominfo demo
+$ virsh domstate demo
+$ virsh start demo
+$ virsh shutdown demo
+$ virsh destroy demo
+\end{shell}
+
+\begin{warnbox}
+\cmd{virsh destroy} не удаляет машину и не стирает диск. Это
+аналог выдёргивания питания: процесс QEMU завершается немедленно.
+Для корректной остановки используйте \cmd{virsh shutdown}.
+\end{warnbox}
+
+Управление автозапуском:
+
+\begin{shell}[language=bash]
+$ virsh autostart demo
+$ virsh autostart --disable demo
+\end{shell}
+
+Автозапуск означает, что домен стартует при запуске
+\cmd{libvirtd}, а не при загрузке хоста сам по себе. Служба
+libvirt должна быть включена.
+
+\section{Жизненный цикл}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X@{}}
+\toprule
+\textbf{Команда} & \textbf{Действие} \\
+\midrule
+\cmd{virsh start} & запустить выключенный домен \\
+\cmd{virsh shutdown} & попросить гостя завершить работу \\
+\cmd{virsh destroy} & немедленно завершить процесс \\
+\cmd{virsh reboot} & перезагрузить гостя \\
+\cmd{virsh suspend} & приостановить выполнение \\
+\cmd{virsh resume} & продолжить выполнение \\
+\cmd{virsh save} & сохранить состояние в файл и остановить \\
+\cmd{virsh restore} & восстановить сохранённое состояние \\
+\cmd{virsh undefine} & удалить описание домена \\
+\bottomrule
+\end{tabularx}
+\caption{Основные команды жизненного цикла}
+\label{tab:virsh-lifecycle}
+\end{table}
+
+Команда \cmd{virsh save demo /var/lib/libvirt/save/demo.save}
+полезна перед экспериментами: она сохраняет память и состояние
+устройств. Восстановление возвращает машину ровно в тот момент.
+
+\section{XML-описание домена}
+
+Посмотреть описание работающей машины:
+
+\begin{shell}[language=bash]
+$ virsh dumpxml demo
+\end{shell}
+
+Минимальный пример:
+
+\begin{xmlcode}[language=xml]
+<domain type='kvm'>
+  <name>demo</name>
+  <memory unit='MiB'>2048</memory>
+  <vcpu>2</vcpu>
+  <os>
+    <type arch='x86_64'>hvm</type>
+    <boot dev='hd'/>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+  </features>
+  <cpu mode='host-passthrough'/>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/var/lib/libvirt/images/demo.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <interface type='network'>
+      <source network='default'/>
+      <model type='virtio'/>
+    </interface>
+    <graphics type='vnc' port='-1' listen='127.0.0.1'/>
+    <console type='pty'/>
+  </devices>
+</domain>
+\end{xmlcode}
+
+Разберём блоки:
+
+\begin{description}[style=nextline]
+  \item[\texttt{domain type='kvm'}] Тип виртуализации. Для
+        аппаратного ускорения~--- \cmd{kvm}.
+  \item[\texttt{memory}] Объём памяти и единицы измерения.
+  \item[\texttt{vcpu}] Число виртуальных процессоров.
+  \item[\texttt{os/type}] Тип гостя: \cmd{hvm} для аппаратной
+        виртуализации.
+  \item[\texttt{boot dev='hd'}] Порядок загрузки.
+  \item[\texttt{cpu mode='host-passthrough'}] Передать гостю
+        процессор хоста без изменений.
+  \item[\texttt{disk}] Диск, его формат и шина.
+  \item[\texttt{interface}] Сеть; \cmd{default}~--- NAT-сеть
+        libvirt.
+  \item[\texttt{graphics}] Способ доступа к экрану.
+  \item[\texttt{console}] Последовательная консоль.
+\end{description}
+
+\section{Создание домена из XML}
+
+Сохраним описание в файл \file{demo.xml} и определим домен:
+
+\begin{shell}[language=bash]
+$ qemu-img create -f qcow2 /var/lib/libvirt/images/demo.qcow2 10G
+$ virsh define demo.xml
+Domain 'demo' defined from demo.xml
+$ virsh start demo
+$ virsh list
+\end{shell}
+
+Файл образа должен быть доступен пользователю \cmd{libvirt-qemu}
+или группе \cmd{kvm}. Проверьте права:
+
+\begin{shell}[language=bash]
+$ sudo chown root:kvm /var/lib/libvirt/images/demo.qcow2
+$ sudo chmod 660 /var/lib/libvirt/images/demo.qcow2
+\end{shell}
+
+Изменить описание существующего домена:
+
+\begin{shell}[language=bash]
+$ virsh edit demo
+\end{shell}
+
+Команда открывает XML в редакторе и проверяет синтаксис при
+сохранении. Если домен запущен, изменения вступят в силу после
+перезапуска (не все параметры поддерживают горячую замену).
+
+\section{Консоль и экран}
+
+Узнать VNC-порт:
+
+\begin{shell}[language=bash]
+$ virsh vncdisplay demo
+127.0.0.1:0
+\end{shell}
+
+Это означает порт 5900. Подключитесь VNC-клиентом.
+
+Для текстовой консоли:
+
+\begin{shell}[language=bash]
+$ virsh console demo
+\end{shell}
+
+Чтобы консоль работала, внутри гостя должен быть настроен
+последовательный порт и getty. В Linux-гостях добавьте в параметры
+ядра \cmd{console=ttyS0}, а в системе включите
+\cmd{serial-getty@ttyS0}. Иначе \cmd{virsh console} покажет
+пустой экран.
+
+\begin{tipbox}
+Если \cmd{virsh console} \enquote{завис} и не реагирует на Enter,
+скорее всего, гость не пишет в последовательный порт. Выход из
+консоли~--- \cmd{Ctrl-]}.
+\end{tipbox}
+
+\section{Сети и хранилища}
+
+libvirt управляет не только доменами, но и сетями, и пулами
+хранения. Пока достаточно посмотреть, что есть:
+
+\begin{shell}[language=bash]
+$ virsh net-list --all
+$ virsh net-dumpxml default
+$ virsh pool-list --all
+$ virsh vol-list default
+\end{shell}
+
+Сеть \cmd{default}~--- NAT с адресом \cmd{192.168.122.1/24} и
+DHCP. Пул \cmd{default} обычно указывает на
+\file{/var/lib/libvirt/images}. Подробно мы разберём их в
+главе~\ref{ch:libvirt-net-storage}.
+
+\section{Журналы и отладка}
+
+Если домен не запускается, смотрите:
+
+\begin{itemize}
+  \item \cmd{virsh domstate demo}~--- состояние;
+  \item \file{/var/log/libvirt/qemu/demo.log}~--- журнал QEMU;
+  \item \cmd{journalctl -u libvirtd}~--- журнал демона;
+  \item \cmd{virsh dumpxml demo}~--- фактическое описание;
+  \item \cmd{virsh domblklist demo} и \cmd{virsh domiflist demo}~---
+        диски и интерфейсы.
+\end{itemize}
+
+\begin{notebox}
+Ошибки прав доступа к образам и сокетам~--- самая частая причина
+проблем с libvirt. Проверяйте, от какого пользователя работает
+QEMU и какие права у файлов.
+\end{notebox}
+
+\begin{labbox}{Домен из XML}
+\begin{enumerate}
+  \item Создайте диск \cmd{demo.qcow2} в
+        \file{/var/lib/libvirt/images}.
+  \item Напишите \file{demo.xml} по образцу из главы и укажите
+        этот диск.
+  \item Выполните \cmd{virsh define demo.xml} и
+        \cmd{virsh start demo}.
+  \item Посмотрите \cmd{virsh dominfo demo}, \cmd{virsh domblklist
+        demo}, \cmd{virsh domiflist demo}.
+  \item Подключитесь к VNC и убедитесь, что машина пытается
+        загрузиться (диск пуст, поэтому загрузка не удастся).
+  \item Добавьте в XML CD-ROM с ISO, перезапустите домен и
+        установите систему.
+  \item Включите автозапуск и проверьте \cmd{virsh dominfo}.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item libvirt управляет QEMU, хранит XML-описания доменов,
+        сети и пулы хранения.
+  \item \cmd{virsh}~--- основной командный интерфейс.
+  \item \cmd{destroy} завершает машину немедленно,
+        \cmd{shutdown}~--- корректно.
+  \item XML описывает память, процессоры, диски, сеть и графику.
+  \item \cmd{virsh edit} безопасно правит описание с проверкой
+        синтаксиса.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Чем \cmd{qemu:///system} отличается от \cmd{qemu:///session}?
+  \item Что делает \cmd{virsh define} и чем это отличается
+        от \cmd{virsh start}?
+  \item Почему \cmd{virsh console} может показывать пустой экран?
+  \item Где искать причину, если домен не запускается?
+  \item Зачем нужен \cmd{virsh save} перед экспериментом?
+\end{selfcheck}

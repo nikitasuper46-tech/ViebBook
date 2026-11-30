@@ -1,0 +1,221 @@
+\chapter{Реестры и доставка образов}
+\label{ch:docker-registry}
+
+Собранный образ нужно доставить туда, где он будет работать:
+на другой компьютер, в тестовый стенд, в production. Для этого служат
+реестры~--- хранилища образов с версионированием и контролем доступа.
+В главе~--- публикация, теги, мультиархитектурные сборки, собственный
+реестр и автоматизация в CI.
+
+\section{Что такое реестр}
+
+\begin{defbox}
+\textbf{Реестр} (\emph{registry})~--- сервис, хранящий образы и
+предоставляющий API для их загрузки и выгрузки. Реестр хранит слои
+по digest, поэтому одинаковые слои не дублируются.
+\end{defbox}
+
+Популярные реестры:
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{Реестр} & \textbf{Особенности} \\
+\midrule
+Docker Hub & публичный по умолчанию, огромная библиотека официальных
+образов, лимиты на анонимные загрузки \\
+GitHub Container Registry (GHCR) & удобен для проектов на GitHub,
+токен \cmd{GITHUB\_TOKEN} \\
+GitLab Container Registry & встроен в GitLab, права наследуются
+из проекта \\
+Amazon ECR, Google Artifact Registry, Azure ACR & облачные реестры
+с интеграцией IAM \\
+Harbor & self-hosted, сканирование, политики, репликация \\
+registry:2 & минимальный эталонный реестр для собственных нужд \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+С точки зрения Docker все реестры выглядят одинаково: имя образа
+начинается с домена реестра, а команды \cmd{pull} и \cmd{push}
+работают по одному протоколу.
+
+\section{Аутентификация}
+
+Публичные образы можно скачивать без входа. Для публикации и для
+приватных образов нужна аутентификация.
+
+\begin{code}[language=bash]
+$ docker login
+Login with your Docker ID to push and pull images from Docker Hub.
+Username: acme
+Password:
+Login Succeeded
+
+$ docker login ghcr.io -u acme
+$ docker logout
+\end{code}
+
+\begin{tipbox}
+В CI используйте токены и флаг \flag{--password-stdin}:
+\cmd{printf '\%s' "\$TOKEN" | docker login ghcr.io -u USER --password-stdin}.
+Так пароль не попадает в историю команд и списки процессов.
+\end{tipbox}
+
+Учётные данные сохраняются в \file{\textasciitilde/.docker/config.json},
+обычно через credential helper (например, \cmd{pass} или
+\cmd{secretservice}). Если helper не настроен, пароль может лежать
+в файле в base64~--- это не шифрование.
+
+\begin{warnbox}
+Не публикуйте \file{\textasciitilde/.docker/config.json} и не передавайте
+его в контейнеры. Для CI создавайте отдельные токены с минимальными
+правами и отзывайте их после использования.
+\end{warnbox}
+
+\section{Имена, теги и стратегии версионирования}
+
+При публикации имя образа должно содержать домен реестра и пространство
+имён:
+
+\begin{code}[language=bash]
+$ docker tag demo-api:1.0 ghcr.io/acme/demo-api:1.0
+$ docker push ghcr.io/acme/demo-api:1.0
+\end{code}
+
+Один образ можно отметить несколькими тегами. Разумная стратегия:
+
+\begin{itemize}
+  \item \textbf{неизменяемая версия}~--- \cmd{1.4.2} (semver) или
+        \cmd{sha-3f2a1c7} (короткий хеш коммита);
+  \item \textbf{скользящая минорная}~--- \cmd{1.4} (обновляется
+        с патчами);
+  \item \textbf{среда}~--- \cmd{staging}, \cmd{production} (указывает
+        на конкретную сборку, но подвижна);
+  \item \cmd{latest}~--- только для удобства разработки, не для
+        production.
+\end{itemize}
+
+\begin{code}[language=bash]
+$ SHA=$(git rev-parse --short HEAD)
+$ docker build -t ghcr.io/acme/demo-api:$SHA -t ghcr.io/acme/demo-api:1.4.2 .
+$ docker push ghcr.io/acme/demo-api:$SHA
+$ docker push ghcr.io/acme/demo-api:1.4.2
+$ docker push --all-tags ghcr.io/acme/demo-api
+\end{code}
+
+\begin{notebox}
+Многие реестры поддерживают неизменяемые теги (tag immutability):
+попытка перезаписать тег отклоняется. Если такой возможности нет,
+фиксируйте digest в манифестах развёртывания~--- это единственная
+по-настоящему неизменяемая ссылка.
+\end{notebox}
+
+\section{Мультиархитектурные образы}
+
+Один тег в реестре может указывать на индекс с отдельными
+манифестами для разных платформ. Сборка, публикация и проверка
+такого индекса разобраны в главе~\ref{ch:supply-chain}.
+
+\section{Собственный реестр}
+
+Для локальной сети или закрытого контура можно поднять реестр
+за пару минут.
+
+\begin{code}[language=bash]
+$ docker run -d --name registry -p 5000:5000 \
+    -v registry-data:/var/lib/registry \
+    --restart unless-stopped \
+    registry:2
+
+$ docker tag demo-api:1.0 localhost:5000/demo-api:1.0
+$ docker push localhost:5000/demo-api:1.0
+$ curl -s http://localhost:5000/v2/_catalog
+{"repositories":["demo-api"]}
+\end{code}
+
+Для доступа с других машин по HTTP (без TLS) реестр нужно объявить
+небезопасным в \file{/etc/docker/daemon.json} на каждой машине:
+
+\begin{code}[language=bash]
+{
+  "insecure-registries": ["registry.local:5000"]
+}
+\end{code}
+
+\begin{warnbox}
+Небезопасный реестр допустим только в изолированной тестовой сети.
+В production используйте TLS и аутентификацию. Готовые решения~---
+Harbor, GitLab Registry, облачные реестры~--- уже содержат HTTPS,
+разграничение прав и сканирование уязвимостей.
+\end{warnbox}
+
+Базовая аутентификация через \cmd{htpasswd}:
+
+\begin{code}[language=bash]
+$ mkdir -p auth
+$ docker run --rm --entrypoint htpasswd httpd:2 \
+    -Bbn acme secret > auth/htpasswd
+
+$ docker run -d --name registry -p 5000:5000 \
+    -v "$(pwd)/auth:/auth" \
+    -e REGISTRY_AUTH=htpasswd \
+    -e REGISTRY_AUTH_HTPASSWD_REALM="Registry Realm" \
+    -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd \
+    registry:2
+\end{code}
+
+\section{Публикация из CI}
+
+Конвейер публикует образ и передаёт digest следующему этапу.
+Полный пример для GHCR приведён в главе~\ref{ch:docker-cicd},
+а проверка происхождения и подписи~--- в главе~\ref{ch:supply-chain}.
+Тег облегчает поиск релиза в реестре. При развёртывании ссылка
+по digest сохраняет привязку к конкретному результату сборки.
+
+\section{Лимиты и кэширование}
+
+Docker Hub ограничивает число скачиваний с одного IP для анонимных
+пользователей и отдельно~--- для авторизованных. Лимиты меняются,
+поэтому проверяйте актуальные условия. Практические меры:
+
+\begin{itemize}
+  \item авторизуйтесь в CI (\cmd{docker login})~--- лимит выше;
+  \item используйте pull-through cache или зеркало реестра;
+  \item в облаках включайте кэширование образов на узлах;
+  \item не скачивайте образ на каждом шаге конвейера~--- один раз
+        на сборку достаточно.
+\end{itemize}
+
+В Compose можно управлять политикой скачивания:
+
+\begin{code}[language=composeyaml]
+services:
+  api:
+    image: ghcr.io/acme/demo-api:1.4.2
+    pull_policy: always
+\end{code}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Реестр хранит образы и слои; имя образа включает домен реестра.
+  \item Публикация требует аутентификации; в CI используйте токены
+        и \flag{--password-stdin}.
+  \item Тег может измениться. Для развёртывания фиксируйте digest.
+  \item Мультиархитектурные образы собираются через
+        \cmd{docker buildx} и публикуются флагом \flag{--push}.
+  \item Доверие к образу обеспечивают сканирование, SBOM, provenance
+        и подписи.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Зачем в имени образа указывать домен реестра?
+  \item Почему \cmd{latest} не подходит для production?
+  \item Чем тег отличается от digest?
+  \item Что хранит индекс мультиплатформенного образа?
+  \item Какие меры снижают риск запуска скомпрометированного образа?
+  \item Как передать токен в \cmd{docker login} без пароля в аргументах?
+\end{selfcheck}

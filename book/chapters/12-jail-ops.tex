@@ -1,0 +1,324 @@
+\chapter{Обслуживание джейлов}
+
+\section{Что значит «обслуживать»}
+
+Создать jail~--- половина работы. Дальше его нужно обновлять,
+наблюдать, резервировать и чинить. Ошибка новичка~--- настроить
+окружение и вспомнить о нём через полгода, когда накопились
+обновления безопасности и непонятные изменения.
+
+Обслуживание джейлов состоит из пяти регулярных задач.
+
+\begin{enumerate}
+  \item Обновление базовой системы и пакетов.
+  \item Наблюдение за состоянием и ресурсами.
+  \item Работа с журналами и ротацией.
+  \item Резервное копирование и проверка восстановления.
+  \item Плановые изменения с откатом.
+\end{enumerate}
+
+\section{Порядок обновлений}
+
+Сначала обновляется хост, затем джейлы. Причина проста: ядро
+у джейлов общее с хостом, и обновлять пользовательские
+программы, не обновив ядро, рискованно.
+
+\begin{shell}[language=bash]
+\# 1. Хост: обновления безопасности
+# freebsd-update fetch
+# freebsd-update install
+
+\# 2. Хост: пакеты
+# pkg update
+# pkg upgrade
+
+\# 3. Каждый jail
+# jexec www freebsd-update fetch
+# jexec www freebsd-update install
+# jexec www pkg update
+# jexec www pkg upgrade
+
+\# 4. Перезапуск служб или самих джейлов
+# service jail restart www
+\end{shell}
+
+\begin{warnbox}
+Не обновляйте все джейлы одновременно без снимка. Обновление
+может принести новую версию библиотеки, несовместимую
+с приложением. Сначала один тестовый jail, затем остальные.
+\end{warnbox}
+
+Если джейлы созданы клонами ZFS, у каждого своя копия базовой
+системы, и обновлять нужно каждый. Для тонких джейлов
+обновляется общая база:
+
+\begin{shell}[language=bash]
+# chroot /jails/base /usr/sbin/freebsd-update fetch install
+\end{shell}
+
+После обновления базы перезапустите тонкие джейлы, чтобы
+службы подхватили новые файлы.
+
+\begin{tipbox}
+Проверяйте, требуется ли перезагрузка ядра:
+\cmd{freebsd-version -kru} покажет расхождение между
+установленным и работающим ядром. Если строки различаются,
+хост нужно перезагрузить~--- а значит, и все джейлы.
+\end{tipbox}
+
+\section{Наблюдение за состоянием}
+
+Минимальный набор команд.
+
+\begin{shell}[language=bash]
+# jls
+# jls -v
+# service jail status
+# top -b -n 1 | head -25
+# vmstat 1 5
+# systat -vmstat
+# rctl -h jail:www
+# df -h
+# zfs list -o space -r zroot/jails
+\end{shell}
+
+Полезно понимать, что показывает каждая:
+
+\begin{description}[style=nextline]
+  \item[\cmd{jls}] Список запущенных джейлов, адреса, пути.
+  \item[\cmd{top}] Нагрузка процессора по процессам; внутри
+        jail видно его собственные процессы.
+  \item[\cmd{vmstat}] Активность памяти, прерываний и диска
+        в динамике.
+  \item[\cmd{rctl -h}] Потребление ресурсов джейлом и сработавшие
+        лимиты.
+  \item[\cmd{zfs list -o space}] Занятое место и квоты наборов
+        данных.
+\end{description}
+
+\subsection{Лимиты и их срабатывание}
+
+Если jail внезапно перестал отвечать, проверьте, не сработал ли
+лимит ресурсов.
+
+\begin{shell}[language=bash]
+# rctl -h jail:www
+# dmesg | grep -i rctl | tail
+# dmesg | grep -i -E 'killed process|out of swap'
+\end{shell}
+
+Правило \cmd{rctl} с действием \cmd{deny} блокирует выделение
+ресурса, а не убивает процесс. Приложение может начать
+возвращать ошибки вместо падения~--- это легко принять
+за ошибку приложения.
+
+\begin{notebox}
+Лимит \cmd{memoryuse} учитывает резидентную память процессов
+jail. Если приложение использует отображённые файлы, учёт
+может отличаться от ожиданий. Сравнивайте \cmd{rctl -h}
+с выводом \cmd{top} внутри jail.
+\end{notebox}
+
+\section{Журналы и ротация}
+
+Во FreeBSD журналы обслуживает \cmd{newsyslog}.
+Настройки хранятся в \file{/etc/newsyslog.conf}.
+Пакеты добавляют файлы в \file{/usr/local/etc/}\,\file{newsyslog.conf.d/}.
+
+Внутри jail собственный \cmd{newsyslog} работает только если
+он запущен в \file{/etc/rc.conf} jail:
+
+\begin{shell}[language=bash]
+# jexec www sysrc newsyslog_enable="YES"
+# jexec www service newsyslog start
+\end{shell}
+
+Если журналы не ротировать, диск заполнится. На хосте следите
+за файлами консоли jail, которые задаются в \file{jail.conf}:
+
+\begin{code}[language=jailconf]
+exec.consolelog = "/var/log/jail_www_console.log";
+\end{code}
+
+Добавьте их в ротацию:
+
+\begin{code}[language=sh]
+/var/log/jail_*_console.log  640  7  100  *  JC
+\end{code}
+
+Строка означает: права \cmd{640}, хранить 7 архивов, ротировать
+при 100~КБ, сжатие и перезапуск не нужны.
+
+\section{Резервное копирование}
+
+\subsection{Снимки ZFS}
+
+Самый быстрый способ зафиксировать состояние:
+
+\begin{shell}[language=bash]
+# zfs snapshot zroot/jails/www@$(date +%F)
+# zfs list -t snapshot -r zroot/jails/www
+\end{shell}
+
+Снимки не заменяют резервную копию: они лежат на том же пуле.
+Для копии на другой носитель используйте отправку:
+
+\begin{shell}[language=bash]
+# zfs send zroot/jails/www@2026-11-27 | \
+    ssh backup.example.org zfs receive backup/jails/www
+\end{shell}
+
+Инкрементальная отправка требует базового снимка:
+
+\begin{shell}[language=bash]
+# zfs send -i @2026-11-26 zroot/jails/www@2026-11-27 | \
+    ssh backup.example.org zfs receive backup/jails/www
+\end{shell}
+
+\subsection{Архив без ZFS}
+
+Если ZFS нет или нужен переносимый архив, остановите службы
+и упакуйте каталог:
+
+\begin{shell}[language=bash]
+# service jail stop www
+# tar -czf /backup/www-$(date +%F).tar.gz -C /jails www
+# service jail start www
+\end{shell}
+
+Для работающего jail архив будет несогласованным: часть файлов
+может измениться во время чтения. Для баз данных это
+недопустимо.
+
+\subsection{Проверка восстановления}
+
+Копия, которую не восстанавливали, не считается резервной.
+Раз в месяц разверните архив на отдельном стенде:
+
+\begin{shell}[language=bash]
+\# на тестовом хосте
+# zfs receive backup/jails/www-test < dump.zfs
+# sysrc jail_list+=" www-test"
+# service jail start www-test
+# jexec www-test service nginx status
+\end{shell}
+
+\begin{tipbox}
+Ведите журнал восстановлений: дата, что восстанавливали,
+сколько времени заняло, что сломалось. Это самый полезный
+документ при реальной аварии.
+\end{tipbox}
+
+\section{Плановые изменения}
+
+Любое изменение джейла проходит одинаково.
+
+\begin{enumerate}
+  \item Снимок или резервная копия.
+  \item Изменение в тестовом окружении.
+  \item Проверка приложения: страница, порт, журналы.
+  \item Применение ко всем джейлам.
+  \item Запись в журнал: что, когда, зачем.
+\end{enumerate}
+
+\begin{code}[language=sh]
+## Журнал изменений
+
+### 2026-11-27
+- www: обновлён nginx 1.26 -> 1.27
+- снимок: zroot/jails/www@2026-11-27-nginx
+- проверка: curl -I http://192.168.122.100/ -> 200
+- откат: zfs rollback zroot/jails/www@2026-11-27-nginx
+\end{code}
+
+\section{Аварии}
+
+\subsection{Jail не стартует}
+
+\begin{enumerate}
+  \item Проверьте конфигурацию: \cmd{jail -c -f /etc/jail.conf www}.
+  \item Посмотрите журнал консоли.
+  \item Проверьте адрес: не занят ли он другим jail.
+  \item Проверьте \file{rootfs}: не отмонтирован ли набор данных.
+\end{enumerate}
+
+\begin{shell}[language=bash]
+# jail -c -f /etc/jail.conf www
+# tail -50 /var/log/jail_www_console.log
+# ifconfig | grep 192.168.122
+# zfs list -r zroot/jails
+# mount | grep jails
+\end{shell}
+
+\subsection{Диск заполнен}
+
+\begin{shell}[language=bash]
+# df -h
+# du -sh /jails/* | sort -h | tail
+# zfs list -o space -r zroot/jails
+# find /jails/www/var/log -type f -size +100M
+\end{shell}
+
+Частые виновники: журналы без ротации, дампы, старые пакеты
+в \file{/var/cache/pkg} и снимки, которые никто не удаляет.
+
+\subsection{Компрометация}
+
+Если есть подозрение, что jail взломан:
+
+\begin{enumerate}
+  \item Снимите снимок для расследования, но не запускайте
+        jail снова в сеть.
+  \item Отключите сетевой доступ.
+  \item Сравните файлы с эталоном (\cmd{mtree} или снимок).
+  \item Пересоздайте jail из чистой базы и перенесите только
+        данные приложения.
+  \item Проверьте хост: общие ядро и сеть могли быть затронуты.
+\end{enumerate}
+
+\begin{warnbox}
+Не пытайтесь \enquote{вылечить} взломанный jail, удаляя
+подозрительные файлы. Без полного аудита вы не узнаете, что
+ещё изменено. Пересоздание из известного чистого состояния
+надёжнее и быстрее.
+\end{warnbox}
+
+\begin{labbox}{Обслуживание двух джейлов}
+\begin{enumerate}
+  \item Создайте снимки двух джейлов с именами по дате.
+  \item Обновите пакеты в одном из них.
+  \item Проверьте, что служба работает, и сравните
+        \cmd{rctl -h} до и после.
+  \item Настройте ротацию журнала консоли на хосте.
+  \item Сделайте архив второго джейла, разверните его под
+        другим именем и запустите.
+  \item Занесите все действия в журнал изменений.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Обновляйте сначала хост, затем джейлы; для тонких
+        джейлов обновляется общая база.
+  \item Наблюдайте \cmd{jls}, \cmd{top}, \cmd{rctl -h}
+        и место в ZFS.
+  \item Ротируйте журналы, включая консольные файлы jail.
+  \item Снимок~--- не резервная копия; отправляйте данные
+        на другой носитель и проверяйте восстановление.
+  \item Любое изменение сопровождается снимком и записью
+        в журнал.
+  \item Взломанный jail пересоздают, а не лечат.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Почему обновления начинаются с хоста?
+  \item Чем обновление тонкого jail отличается от обновления
+        клона?
+  \item Что показывает \cmd{rctl -h} и почему лимит может
+        не убить процесс?
+  \item Почему снимок ZFS не считается резервной копией?
+  \item Что делать в первую очередь при подозрении на взлом
+        jail?
+\end{selfcheck}

@@ -1,0 +1,72 @@
+\begin{titlepage}
+\thispagestyle{empty}
+\begin{tikzpicture}[remember picture, overlay]
+  \fill[accent] (current page.north west) rectangle ([yshift=-11cm]current page.north east);
+
+  % Четыре технологии: jail, KVM, LXC, Docker
+  \begin{scope}[shift={([xshift=-6.6cm,yshift=-3.1cm]current page.north east)},
+                font=\sffamily\scriptsize, text=white]
+    \draw[white, opacity=0.30, line width=0.8pt, rounded corners=2pt,
+          fill=white, fill opacity=0.05] (0,0) rectangle (2.4,1.85);
+    \draw[white, opacity=0.30, line width=0.7pt] (0.32,1.85) -- (0.32,0.6) -- (2.4,0.6);
+    \node[anchor=north west, opacity=0.75] at (0.10,1.74) {jail};
+
+    \draw[white, opacity=0.30, line width=0.8pt, rounded corners=2pt,
+          fill=white, fill opacity=0.05] (1.15,-1.05) rectangle (3.55,0.8);
+    \draw[white, opacity=0.30, line width=0.7pt] (1.47,0.8) -- (1.47,-0.45) -- (3.55,-0.45);
+    \node[anchor=north west, opacity=0.75] at (1.25,0.69) {KVM};
+
+    \draw[white, opacity=0.30, line width=0.8pt, rounded corners=2pt,
+          fill=white, fill opacity=0.05] (2.3,-2.1) rectangle (4.7,-0.25);
+    \draw[white, opacity=0.30, line width=0.7pt] (2.62,-0.25) -- (2.62,-1.5) -- (4.7,-1.5);
+    \node[anchor=north west, opacity=0.75] at (2.40,-0.36) {LXC};
+
+    \draw[white, opacity=0.30, line width=0.8pt, rounded corners=2pt,
+          fill=white, fill opacity=0.05] (3.45,-3.15) rectangle (5.85,-1.3);
+    \draw[white, opacity=0.30, line width=0.7pt] (3.77,-1.3) -- (3.77,-2.55) -- (5.85,-2.55);
+    \node[anchor=north west, opacity=0.75] at (3.55,-1.41) {Docker};
+  \end{scope}
+
+  \node[anchor=north west, text width=12cm, align=left, font=\sffamily]
+    at ([xshift=2.7cm,yshift=-2.5cm]current page.north west) {%
+      {\color{white!80!accent}\bfseries\small\MakeUppercase{Практический учебник}}\\[0.65cm]
+      {\color{white}\bfseries\fontsize{40}{44}\selectfont ИЗОЛЯЦИЯ\\[2pt]И КОНТЕЙНЕРЫ}\\[0.55cm]
+      {\color{white!90!accent}\Large BSD Jails, KVM/QEMU/Virsh,\\ LXC и Docker}
+  };
+\end{tikzpicture}
+
+\vspace*{11.9cm}
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\footnotesize, x=1cm, y=1cm]
+  \draw[fill=accent!6, draw=accent!55!black, rounded corners=2pt] (0,3.0) rectangle (12.6,3.78);
+  \node[anchor=west, text=accent!85!black] at (0.3,3.39)
+    {\textbf{BSD Jails}~--- изоляция процессов FreeBSD на общем ядре};
+
+  \draw[fill=accent!10, draw=accent!55!black, rounded corners=2pt] (0,2.0) rectangle (12.6,2.78);
+  \node[anchor=west, text=accent!85!black] at (0.3,2.39)
+    {\textbf{KVM/QEMU}~--- виртуальные машины с собственным ядром};
+
+  \draw[fill=accent!16, draw=accent!55!black, rounded corners=2pt] (0,1.0) rectangle (12.6,1.78);
+  \node[anchor=west, text=accent!85!black] at (0.3,1.39)
+    {\textbf{LXC/LXD}~--- лёгкие системные контейнеры Linux};
+
+  \draw[fill=accent!22, draw=accent!55!black, rounded corners=2pt] (0,0.0) rectangle (12.6,0.78);
+  \node[anchor=west, text=accent!85!black] at (0.3,0.39)
+    {\textbf{Docker}~--- прикладные контейнеры, образы и Compose};
+
+  \node[anchor=north, text=muted, align=center] at (6.3,-0.35)
+    {Четыре инструмента решают одну задачу по-разному.\\Вы научитесь выбирать подходящий и уверенно им пользоваться.};
+\end{tikzpicture}
+\end{center}
+
+\vfill
+
+\begin{center}
+  {\sffamily\small\color{muted}
+   Шесть частей \textbullet{} 35~глав \textbullet{} приложения\\
+   Пошаговые лабораторные, схемы и вопросы для самопроверки}\\[0.5cm]
+  {\sffamily\bfseries\large\color{accent} 2026}
+\end{center}
+
+\end{titlepage}

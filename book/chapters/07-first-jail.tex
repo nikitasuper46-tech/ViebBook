@@ -1,0 +1,334 @@
+\chapter{Первый jail вручную}
+\label{ch:first-jail}
+
+\section{План}
+
+Создадим один jail с веб-сервером nginx. Параметры:
+
+\begin{description}[style=nextline]
+  \item[Имя] \cmd{www}
+  \item[Корень] \file{/jails/www}
+  \item[Адрес] \cmd{192.168.122.100/24}
+  \item[Интерфейс хоста] \cmd{vtnet0}
+  \item[Имя хоста] \cmd{www.lab}
+\end{description}
+
+Адрес выбран из сети libvirt по умолчанию (\cmd{192.168.122.0/24}).
+Если ваша сеть другая, подставьте свободный адрес из неё.
+Проверить сеть хоста можно командой \cmd{ifconfig}.
+
+\section{Подготовка места}
+
+Создадим набор данных ZFS. Если ZFS не используется, достаточно
+каталога, но снимки и клоны будут недоступны.
+
+\begin{shell}[language=bash]
+# zfs create zroot/jails/www
+# zfs list zroot/jails/www
+NAME             USED  AVAIL  REFER  MOUNTPOINT
+zroot/jails/www   96K  18.1G    96K  /zroot/jails/www
+\end{shell}
+
+По умолчанию ZFS монтирует набор в \file{/zroot/jails/www}.
+Нам нужен путь \file{/jails/www}. Проще создать отдельный
+родительский набор с нужной точкой монтирования:
+
+\begin{shell}[language=bash]
+# zfs create -o mountpoint=/jails zroot/jails
+# zfs create zroot/jails/www
+# df -h /jails/www
+\end{shell}
+
+Если набор \cmd{zroot/jails} уже существует, измените точку
+монтирования:
+
+\begin{shell}[language=bash]
+# zfs set mountpoint=/jails zroot/jails
+\end{shell}
+
+\section{Установка базовой системы}
+
+Внутри jail нужна полноценная базовая система FreeBSD: \file{/bin},
+\file{/sbin}, \file{/lib}, конфигурация. Есть два простых способа.
+
+\textbf{Способ 1. bsdinstall.} Утилита установки умеет ставить
+базовую систему в указанный каталог:
+
+\begin{shell}[language=bash]
+# bsdinstall jail /jails/www
+\end{shell}
+
+Мастер попросит выбрать зеркало и наборы компонентов. Для веб-сервера
+достаточно базовой системы и \cmd{lib32} (если нужны 32-битные
+программы). Документация и исходники не обязательны.
+
+\textbf{Способ 2. Копирование с хоста.} Быстрее, но требует
+аккуратности:
+
+\begin{shell}[language=bash]
+# cd /jails/www
+# tar -cf - -C / bin boot lib libexec rescue sbin usr | tar -xf -
+# mkdir -p dev proc tmp var
+# chmod 1777 tmp
+\end{shell}
+
+Второй способ копирует и хостовые конфигурации, которые придётся
+чистить. Для первых экспериментов удобнее \cmd{bsdinstall}.
+
+\begin{notebox}
+Если \cmd{bsdinstall jail} не находит наборы, проверьте,
+что установлены \file{/usr/freebsd-dist} или доступно зеркало.
+Во FreeBSD 14 можно также использовать команду
+\cmd{bsdinstall jail} с указанием версии и зеркала в интерактивном
+режиме.
+\end{notebox}
+
+\section{Минимальная настройка}
+
+Скопируем файлы, без которых jail не сможет работать с сетью
+и временем:
+
+\begin{shell}[language=bash]
+# cp /etc/resolv.conf /jails/www/etc/resolv.conf
+# cp /etc/localtime   /jails/www/etc/localtime
+# cp /etc/hosts       /jails/www/etc/hosts
+\end{shell}
+
+Зададим имя хоста внутри jail:
+
+\begin{shell}[language=bash]
+# echo 'hostname="www.lab"' > /jails/www/etc/rc.conf
+\end{shell}
+
+Убедитесь, что в \file{/jails/www/etc/rc.conf} нет лишних служб.
+Для первого запуска этого достаточно.
+
+\section{devfs}
+
+Внутри jail нужны устройства: как минимум \file{/dev/null},
+\file{/dev/zero}, \file{/dev/random}. Их предоставляет devfs.
+Есть два способа смонтировать его: вручную и через конфигурацию
+jail.
+
+Вручную:
+
+\begin{shell}[language=bash]
+# mount -t devfs devfs /jails/www/dev
+\end{shell}
+
+Такой mount исчезнет после перезагрузки. Надёжнее указать
+\cmd{mount.devfs} в параметрах jail~--- тогда \cmd{jail} смонтирует
+devfs сам при запуске. Мы так и сделаем.
+
+\section{Сетевой адрес}
+
+Хост должен принимать пакеты на адрес jail. Добавим алиас на
+интерфейс и сохраним его в конфигурации:
+
+\begin{shell}[language=bash]
+# ifconfig vtnet0 alias 192.168.122.100/24
+# sysrc ifconfig_vtnet0_alias0="inet 192.168.122.100/24"
+\end{shell}
+
+Проверьте:
+
+\begin{shell}[language=bash]
+# ifconfig vtnet0 | grep 192.168.122
+        inet 192.168.122.50 netmask 0xffffff00 broadcast 192.168.122.255
+        inet 192.168.122.100 netmask 0xffffff00 broadcast 192.168.122.255
+\end{shell}
+
+\section{Конфигурация jail}
+
+Создадим \file{/etc/jail.conf}. Это обычный текстовый файл
+с блоками параметров.
+
+\begin{code}[language=jailconf]
+exec.start = "/bin/sh /etc/rc";
+exec.stop  = "/bin/sh /etc/rc.shutdown";
+exec.clean;
+mount.devfs;
+devfs_ruleset = 4;
+
+www {
+    host.hostname = "www.lab";
+    path = "/jails/www";
+    ip4.addr = "192.168.122.100";
+    interface = "vtnet0";
+    allow.raw_sockets;
+    exec.consolelog = "/var/log/jail_www_console.log";
+}
+\end{code}
+
+Разберём параметры.
+
+\begin{description}[style=nextline]
+  \item[\texttt{exec.start}] Команда, которая запускается внутри
+        jail. \file{/etc/rc} поднимает службы, включённые
+        в \file{rc.conf}.
+  \item[\texttt{exec.stop}] Команда корректной остановки.
+  \item[\texttt{exec.clean}] Очищает окружение перед запуском,
+        чтобы переменные хоста не протекали внутрь.
+  \item[\texttt{mount.devfs}] Автоматически монтирует devfs
+        в \file{/jails/www/dev}.
+  \item[\texttt{devfs\_ruleset = 4}] Использует стандартный
+        набор правил для jail; правило 4~--- базовый набор,
+        который подходит большинству служб.
+  \item[\texttt{host.hostname}] Имя хоста внутри jail.
+  \item[\texttt{path}] Корень файловой системы.
+  \item[\texttt{ip4.addr}] Адрес jail. Можно указать несколько
+        адресов через запятую.
+  \item[\texttt{interface}] Интерфейс, на котором действует адрес.
+  \item[\texttt{allow.raw\_sockets}] Разрешает raw-сокеты.
+        Нужно для \cmd{ping} внутри jail; для многих сервисов
+        не требуется.
+  \item[\texttt{exec.consolelog}] Файл, куда пишется консоль jail.
+        Полезно для отладки.
+\end{description}
+
+\begin{warnbox}
+Файл \file{/etc/jail.conf} должен быть доступен только root:
+\cmd{chmod 600 /etc/jail.conf}. Ошибка в параметрах может
+привести к запуску jail с лишними правами.
+\end{warnbox}
+
+\section{Запуск}
+
+Включим службу jail и запустим наш экземпляр:
+
+\begin{shell}[language=bash]
+# sysrc jail_enable="YES"
+# sysrc jail_list="www"
+# service jail start www
+Starting jails: www.
+# jls
+   JID  IP Address      Hostname                      Path
+     1  192.168.122.100 www.lab                       /jails/www
+\end{shell}
+
+Если \cmd{jls} ничего не показывает, запустите jail вручную
+с диагностикой:
+
+\begin{shell}[language=bash]
+# jail -c -f /etc/jail.conf www
+\end{shell}
+
+Сообщения об ошибках обычно указывают на неверный путь, занятый
+адрес или синтаксис конфигурации.
+
+\section{Работа внутри}
+
+Войдём в jail:
+
+\begin{shell}[language=bash]
+# jexec www sh
+# ps aux
+# hostname
+www.lab
+\end{shell}
+
+Внутри виден свой набор процессов. Теперь поставим nginx:
+
+\begin{shell}[language=bash]
+# env ASSUME_ALWAYS_YES=yes pkg bootstrap
+# pkg install -y nginx
+# sysrc nginx_enable="YES"
+# service nginx start
+# sockstat -4 -l | grep nginx
+\end{shell}
+
+Проверим с хоста:
+
+\begin{shell}[language=bash]
+# fetch -qo - http://192.168.122.100 | head -5
+\end{shell}
+
+Если страница открылась, jail работает. Обратите внимание:
+nginx запущен внутри jail, но слушает адрес, принадлежащий хосту.
+Так и должна работать сеть без VNET: jail использует сетевой стек
+хоста, но только с назначенными ему адресами.
+
+\section{Остановка и удаление}
+
+Корректная остановка:
+
+\begin{shell}[language=bash]
+# service jail stop www
+# jls
+\end{shell}
+
+Полное удаление:
+
+\begin{shell}[language=bash]
+# service jail stop www
+# zfs destroy zroot/jails/www
+# sysrc jail_list=""
+\end{shell}
+
+Если использовался обычный каталог, удалите его командой
+\cmd{rm -rf /jails/www}, предварительно убедившись, что это
+действительно корень jail, а не смонтированный набор данных.
+
+\begin{labbox}{Первый jail с nginx}
+\begin{enumerate}
+  \item Создайте набор данных \cmd{zroot/jails/www} с точкой
+        монтирования \file{/jails/www}.
+  \item Установите базовую систему через \cmd{bsdinstall jail}.
+  \item Скопируйте \file{resolv.conf}, \file{localtime} и
+        \file{hosts}; задайте имя хоста.
+  \item Добавьте алиас \cmd{192.168.122.100/24} на \cmd{vtnet0}
+        и сохраните его в \file{rc.conf}.
+  \item Опишите jail в \file{/etc/jail.conf} и запустите его.
+  \item Внутри установите nginx, включите службу и проверьте
+        страницу с хоста.
+  \item Остановите jail, затем запустите снова и убедитесь,
+        что nginx поднялся автоматически.
+\end{enumerate}
+
+Дополнительное задание: создайте второго пользователя внутри
+jail командой \cmd{adduser} и проверьте, что он не существует
+на хосте. Это наглядно показывает разделение баз пользователей.
+\end{labbox}
+
+\section{Типичные ошибки}
+
+\begin{description}[style=nextline]
+  \item[\texttt{jail: \textbackslash"www\textbackslash" not found}] Опечатка
+        в имени или конфигурация не прочитана. Проверьте
+        \cmd{jail -c -f /etc/jail.conf www}.
+  \item[Нет сети] Не добавлен алиас, неверный адрес или
+        в \file{resolv.conf} внутри jail указан недоступный DNS.
+  \item[\texttt{pkg: not found}] Базовая система установлена
+        не полностью или отсутствует \file{/usr/sbin/pkg}.
+        Выполните \cmd{pkg bootstrap}.
+  \item[nginx не стартует] Внутри jail нет \file{/dev/null}
+        или devfs не смонтирован. Проверьте \cmd{ls /jails/www/dev}.
+  \item[Адрес уже занят] Другой jail или служба использует тот же
+        IP. Проверьте \cmd{ifconfig} и \cmd{sockstat}.
+\end{description}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Минимальный jail состоит из корневого каталога, базовой
+        системы, devfs, сетевого адреса и записи в
+        \file{/etc/jail.conf}.
+  \item \cmd{bsdinstall jail} устанавливает базовую систему
+        в каталог; \cmd{jexec} даёт доступ внутрь.
+  \item Для сети достаточно алиаса на интерфейсе хоста.
+  \item \cmd{service jail start|stop} управляет джейлами,
+        \cmd{jls} показывает состояние.
+  \item Большинство проблем решается проверкой пути, адреса
+        и сообщений \cmd{jail -c}.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Зачем jail нужен собственный \file{/etc/resolv.conf}?
+  \item Что делает параметр \cmd{mount.devfs} и почему без него
+        многие службы не запустятся?
+  \item Почему адрес jail добавляется как алиас на интерфейс хоста?
+  \item Чем \cmd{service jail stop} отличается от \cmd{jail -r}?
+  \item Как проверить, что jail действительно изолирован
+        по процессам?
+\end{selfcheck}

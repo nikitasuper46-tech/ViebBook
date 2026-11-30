@@ -1,0 +1,267 @@
+\chapter{LXC: первые контейнеры}
+\label{ch:lxc-first}
+
+\section{Что такое LXC}
+
+LXC (Linux Containers)~--- набор инструментов и библиотека для
+запуска контейнеров уровня операционной системы на Linux.
+Контейнер LXC выглядит как обычная машина: внутри работает init
+(systemd или sysvinit), есть пользователи, службы, пакетный
+менеджер и сетевое имя.
+
+\begin{defbox}[title={Определение: LXC}]
+\textbf{LXC}~--- технология контейнеризации Linux, использующая
+пространства имён, контрольные группы, capabilities и мандатный
+контроль доступа. Контейнер LXC содержит полноценную файловую
+систему дистрибутива и запускает собственный init.
+\end{defbox}
+
+LXC не является \enquote{Docker без слоёв}. Разница в философии:
+
+\begin{itemize}
+  \item Docker рассчитан на одно приложение в контейнере,
+        образы и слои, оркестрацию;
+  \item LXC рассчитан на долгоживущую систему с несколькими
+        службами, ближе к лёгкой виртуальной машине;
+  \item LXD и Incus~--- надстройки над LXC с образами, API,
+        профилями и кластеризацией.
+\end{itemize}
+
+\section{Установка}
+
+В Ubuntu 24.04 и Debian 12:
+
+\begin{shell}[language=bash]
+$ sudo apt update
+$ sudo apt install -y lxc lxc-templates uidmap
+$ lxc-checkconfig
+\end{shell}
+
+Команда \cmd{lxc-checkconfig} показывает, какие механизмы ядра
+доступны. Все важные пункты должны быть \cmd{enabled}. Если
+чего-то нет, проверьте ядро и модули.
+
+Проверим сеть по умолчанию:
+
+\begin{shell}[language=bash]
+$ systemctl status lxc-net --no-pager
+$ ip addr show lxcbr0
+$ ip route
+\end{shell}
+
+Служба \cmd{lxc-net} создаёт мост \cmd{lxcbr0} с адресом
+\cmd{10.0.3.1/24} и запускает dnsmasq для DHCP. Контейнеры
+получают адреса \cmd{10.0.3.x} и выходят наружу через NAT.
+
+\section{Типы контейнеров}
+
+\begin{description}[style=nextline]
+  \item[Привилегированный] Создаётся от root, процессы внутри
+        работают с реальными UID хоста. Проще, но менее
+        безопасен.
+  \item[Непривилегированный] Создаётся обычным пользователем,
+        UID внутри отображаются в диапазон subordinate UID.
+        Безопаснее, но требует настройки \file{/etc/subuid}
+        и \file{/etc/subgid}.
+\end{description}
+
+По умолчанию \cmd{sudo lxc-create} создаёт привилегированный
+контейнер. Непривилегированные контейнеры мы разберём в главе~\ref{ch:lxc-config}.
+
+\section{Создание первого контейнера}
+
+Посмотрим доступные шаблоны:
+
+\begin{shell}[language=bash]
+$ ls /usr/share/lxc/templates/
+$ lxc-create -t download -- --list | head -20
+\end{shell}
+
+Создадим Debian:
+
+\begin{shell}[language=bash]
+$ sudo lxc-create -n web1 -t download -- \
+    -d debian -r bookworm -a amd64
+\end{shell}
+
+Шаблон \cmd{download} скачает минимальный образ выбранного
+дистрибутива. Процесс занимает минуту-две и требует интернета.
+
+\begin{tipbox}
+Если \cmd{lxc-create} жалуется на отсутствие шаблона
+\cmd{lxc-download}, установите пакет \cmd{lxc-templates} или
+скачайте шаблон вручную из репозитория LXC. В некоторых
+дистрибутивах шаблоны вынесены в отдельный пакет.
+\end{tipbox}
+
+\section{Управление}
+
+Основные команды:
+
+\begin{shell}[language=bash]
+$ sudo lxc-ls -f
+NAME   STATE   AUTOSTART GROUPS IPV4 IPV6
+web1   STOPPED 0         -      -    -
+
+$ sudo lxc-start -n web1 -d
+$ sudo lxc-info -n web1
+Name:           web1
+State:          RUNNING
+PID:            12345
+IP:             10.0.3.25
+...
+
+$ sudo lxc-attach -n web1
+root@web1:/#
+\end{shell}
+
+Внутри контейнера:
+
+\begin{shell}[language=bash]
+# hostname
+web1
+# ps aux
+# ip addr
+# cat /etc/os-release
+\end{shell}
+
+Остановка и удаление:
+
+\begin{shell}[language=bash]
+$ sudo lxc-stop -n web1
+$ sudo lxc-destroy -n web1
+\end{shell}
+
+\begin{description}[style=nextline]
+  \item[\cmd{lxc-ls}] Список контейнеров; \cmd{-f} добавляет
+        состояние, адреса и автозапуск.
+  \item[\cmd{lxc-start}] Запуск; \cmd{-d}~--- в фоне,
+        \cmd{-F}~--- на переднем плане.
+  \item[\cmd{lxc-info}] Подробная информация.
+  \item[\cmd{lxc-attach}] Вход в контейнер через пространства
+        имён. Требует прав root.
+  \item[\cmd{lxc-console}] Подключение к консоли контейнера.
+  \item[\cmd{lxc-stop}] Остановка.
+  \item[\cmd{lxc-destroy}] Удаление контейнера и его файлов.
+\end{description}
+
+\section{attach против console}
+
+\cmd{lxc-attach} запускает новую оболочку внутри контейнера,
+используя его пространства имён. Это не вход через getty и не
+зависит от того, настроен ли вход в систему.
+
+\cmd{lxc-console} подключается к виртуальному терминалу
+контейнера. Для входа нужен логин и пароль. Пароль root по
+умолчанию задаётся при создании и выводится в конце
+\cmd{lxc-create}; если вы его не сохранили, смените через
+\cmd{lxc-attach}:
+
+\begin{shell}[language=bash]
+# passwd
+\end{shell}
+
+\begin{notebox}
+\cmd{lxc-attach} работает только от root (или через sudo).
+Это не ограничение LXC, а следствие того, что для входа
+в пространства имён нужны привилегии.
+\end{notebox}
+
+\section{Первая служба}
+
+Поставим nginx внутри контейнера:
+
+\begin{shell}[language=bash]
+# apt update
+# apt install -y nginx
+# systemctl enable --now nginx
+# systemctl status nginx --no-pager
+# curl -I http://localhost
+\end{shell}
+
+С хоста проверим адрес контейнера:
+
+\begin{shell}[language=bash]
+$ sudo lxc-info -n web1 -iH
+10.0.3.25
+$ curl -I http://10.0.3.25/
+\end{shell}
+
+Если страница открылась, контейнер работает как обычная машина
+в сети.
+
+\section{Автозапуск}
+
+Включим автоматический старт при загрузке хоста. Добавим в
+\file{/var/lib/lxc/web1/config}:
+
+\begin{code}[language=sh]
+lxc.start.auto = 1
+lxc.start.delay = 5
+\end{code}
+
+и проверим:
+
+\begin{shell}[language=bash]
+$ sudo lxc-ls -f
+$ sudo lxc-autostart -L
+\end{shell}
+
+Служба \cmd{lxc.service} запускает контейнеры с
+\cmd{lxc.start.auto = 1}. Убедитесь, что она включена:
+
+\begin{shell}[language=bash]
+$ systemctl is-enabled lxc
+\end{shell}
+
+\section{Шаблоны}
+
+LXC поставляется с шаблонами для разных дистрибутивов. Список
+зависит от пакета:
+
+\begin{shell}[language=bash]
+$ ls /usr/share/lxc/templates/
+lxc-alpine  lxc-debian  lxc-download  lxc-ubuntu ...
+\end{shell}
+
+Шаблон \cmd{lxc-download} универсален: он скачивает готовый
+rootfs с сервера образов. Шаблоны вроде \cmd{lxc-debian}
+используют debootstrap и собирают систему локально.
+
+\begin{labbox}{Первый контейнер LXC}
+\begin{enumerate}
+  \item Установите LXC и проверьте \cmd{lxc-checkconfig}.
+  \item Создайте контейнер \cmd{web1} с Debian bookworm.
+  \item Запустите его и войдите через \cmd{lxc-attach}.
+  \item Установите nginx, включите службу и проверьте
+        \cmd{curl} внутри и с хоста.
+  \item Задайте пароль root и попробуйте войти через
+        \cmd{lxc-console}.
+  \item Включите автозапуск, перезагрузите хост и проверьте,
+        что контейнер поднялся.
+  \item Остановите и удалите контейнер.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item LXC запускает полноценные системы Linux на общем ядре
+        с помощью namespaces и cgroups.
+  \item LXC ближе к лёгкой виртуальной машине, Docker~---
+        к упаковке одного приложения.
+  \item \cmd{lxc-create}, \cmd{lxc-start}, \cmd{lxc-attach},
+        \cmd{lxc-stop} и \cmd{lxc-destroy}~--- базовый набор
+        команд.
+  \item Сеть по умолчанию~--- мост \cmd{lxcbr0} с NAT и DHCP.
+  \item Автозапуск задаётся в конфигурации контейнера.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Чем LXC отличается от Docker по назначению?
+  \item Что делает служба \cmd{lxc-net}?
+  \item Чем \cmd{lxc-attach} отличается от \cmd{lxc-console}?
+  \item Почему привилегированный контейнер менее безопасен?
+  \item Где хранится конфигурация контейнера?
+\end{selfcheck}

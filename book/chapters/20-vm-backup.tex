@@ -1,0 +1,274 @@
+\chapter{Резервное копирование и восстановление доменов}
+
+\section{Что нужно сохранять}
+
+Виртуальная машина состоит из нескольких частей, и потеря любой
+из них усложняет восстановление.
+
+\begin{description}[style=nextline]
+  \item[Диски] Основные данные: файлы, базы, журналы.
+  \item[XML-описание] Память, процессоры, устройства, сеть.
+        Без него машину придётся собирать заново.
+  \item[Прошивка UEFI] Переменные NVRAM при загрузке через UEFI.
+  \item[Секреты] Ключи, пароли, сертификаты, если они не
+        хранятся отдельно.
+  \item[Конфигурация приложений] Часто лежит на диске, но
+        не всегда~--- проверьте.
+\end{description}
+
+\begin{code}[language=sh]
+\# Сохранить описание домена
+virsh dumpxml demo > demo.xml
+
+\# Сохранить NVRAM (если используется UEFI)
+cp /var/lib/libvirt/qemu/nvram/demo_VARS.fd /backup/
+\end{code}
+
+\section{Стратегии}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X X X@{}}
+\toprule
+\textbf{Стратегия} & \textbf{Простой} & \textbf{Согласованность} & \textbf{Когда} \\
+\midrule
+Остановить и скопировать & десятки секунд--минуты & полная
+& небольшие сервисы, ночные окна \\
+Снимок хранилища & секунды & зависит от ФС гостя & ZFS, LVM, Ceph \\
+\cmd{blockcopy} & без простоя & хорошая & большие диски,
+работающие сервисы \\
+Снимок libvirt & секунды & средняя & быстрый откат, не бэкап \\
+Средства приложения & зависит & идеальная & базы данных \\
+\bottomrule
+\end{tabularx}
+\caption{Стратегии резервного копирования доменов}
+\label{tab:vm-backup-strategies}
+\end{table}
+
+\section{Копирование остановленного домена}
+
+Самый надёжный и самый простой способ.
+
+\begin{shell}[language=bash]
+$ virsh shutdown demo
+$ virsh domstate demo      # ждём "shut off"
+$ virsh dumpxml demo > /backup/demo.xml
+$ cp /var/lib/libvirt/images/demo.qcow2 /backup/
+$ virsh start demo
+\end{shell}
+
+Если диск в формате qcow2 с backing-файлами, копировать нужно
+всю цепочку. Проще слить её заранее:
+
+\begin{shell}[language=bash]
+$ qemu-img info --backing-chain /var/lib/libvirt/images/demo.qcow2
+$ virsh blockcommit demo vda --active --pivot
+\end{shell}
+
+\section{Снимки хранилища}
+
+На ZFS и LVM снимок атомарен и делается мгновенно.
+
+\begin{shell}[language=bash]
+\# ZFS: гость должен быть остановлен или ФС заморожена
+# zfs snapshot zroot/vms/demo@backup-$(date +%F)
+# zfs send zroot/vms/demo@backup-2026-11-27 | \
+    ssh backup.example.org zfs receive backup/vms/demo
+
+\# LVM
+# lvcreate -L 20G -s -n demo-snap /dev/vg0/demo
+# dd if=/dev/vg0/demo-snap of=/backup/demo.raw bs=4M status=progress
+# lvremove /dev/vg0/demo-snap
+\end{shell}
+
+\begin{warnbox}
+Снимок работающей файловой системы может быть несогласованным:
+журнал ФС и данные на диске отражают разные моменты. Для
+XFS и ext4 помогает \cmd{fsfreeze} через гостевой агент,
+для баз данных~--- только дамп средствами СУБД.
+\end{warnbox}
+
+\section{Резервное копирование без простоя}
+
+\subsection{blockcopy}
+
+Команда \cmd{blockcopy} копирует диск, пока гость работает.
+
+\begin{shell}[language=bash]
+$ virsh blockcopy demo vda /backup/demo-copy.qcow2 \
+    --format qcow2 --transient --verbose --wait
+\end{shell}
+
+Флаг \cmd{--transient} означает, что по завершении домен
+вернётся к исходному диску, а копия останется отдельным файлом.
+Проверьте результат:
+
+\begin{shell}[language=bash]
+$ qemu-img check /backup/demo-copy.qcow2
+$ qemu-img info /backup/demo-copy.qcow2
+\end{shell}
+
+\subsection{Снимок диска и blockcommit}
+
+\begin{shell}[language=bash]
+$ virsh snapshot-create-as demo bkp --disk-only --atomic
+$ qemu-img convert -O qcow2 \
+    /var/lib/libvirt/images/demo.bkp.qcow2 /backup/demo.qcow2
+$ virsh blockcommit demo vda --active --pivot
+\end{shell}
+
+Этот способ даёт согласованность на уровне блока, но не
+файловой системы. Для баз данных всё равно нужен логический
+дамп.
+
+\section{Логические дампы}
+
+Для PostgreSQL и MySQL предпочтительны средства самой СУБД.
+
+\begin{shell}[language=bash]
+\# PostgreSQL внутри гостя
+# sudo -u postgres pg_dumpall -f /var/backups/all.sql
+
+\# MySQL/MariaDB
+# mysqldump --all-databases --single-transaction \
+    > /var/backups/all.sql
+\end{shell}
+
+Затем файл забирают с гостя обычными средствами или через
+привязанный каталог. Преимущество~--- дамп можно восстановить
+на другой версии СУБД и на другой платформе.
+
+\section{Полная схема}
+
+Рабочая схема для небольшого стенда:
+
+\begin{enumerate}
+  \item Ежедневно: логический дамп баз в файл внутри гостя.
+  \item Ежедневно: \cmd{blockcopy} или снимок хранилища диска.
+  \item Еженедельно: полная копия на внешний носитель
+        (\cmd{zfs send} или \cmd{rsync}).
+  \item Ежемесячно: тестовое восстановление на отдельном
+        стенде.
+  \item Постоянно: XML и конфигурации в Git.
+\end{enumerate}
+
+\begin{code}[language=sh]
+#!/bin/sh
+set -eu
+name="$1"
+stamp=$(date +%F-%H%M)
+out="/backup/$name/$stamp"
+mkdir -p "$out"
+
+virsh dumpxml "$name" > "$out/domain.xml"
+
+for disk in $(virsh domblklist "$name" --details \
+    | awk '$2=="disk"{print $4}'); do
+  base=$(basename "$disk")
+  qemu-img convert -O qcow2 "$disk" "$out/$base"
+done
+
+echo "backup of $name done to $out"
+\end{code}
+
+\begin{notebox}
+Скрипт выше делает копию без остановки домена и без заморозки
+файловой системы. Для тестового стенда это допустимо, для
+production~--- только вместе с логическим дампом приложения
+или с заморозкой через гостевой агент.
+\end{notebox}
+
+\section{Восстановление}
+
+\subsection{Из XML и диска}
+
+\begin{shell}[language=bash]
+$ virsh define /backup/demo/domain.xml
+$ cp /backup/demo/demo.qcow2 /var/lib/libvirt/images/demo.qcow2
+$ virsh start demo
+$ virsh console demo
+\end{shell}
+
+Если менялись пути, отредактируйте XML перед \cmd{define}.
+
+\subsection{Из снапшота ZFS}
+
+\begin{shell}[language=bash]
+# zfs receive backup/vms/demo@restore < dump.zfs
+# zfs clone backup/vms/demo@restore zroot/vms/demo-restored
+# zfs set mountpoint=/var/lib/libvirt/images/demo-restored \
+    zroot/vms/demo-restored
+\end{shell}
+
+Затем поправьте источник диска в XML на новый путь.
+
+\subsection{Проверка восстановления}
+
+\begin{enumerate}
+  \item Машина загружается без ошибок.
+  \item Службы запускаются автоматически.
+  \item Данные на месте: контрольная сумма или запрос к базе.
+  \item Сеть работает, адрес получен.
+  \item Журналы не содержат ошибок восстановления.
+\end{enumerate}
+
+\begin{tipbox}
+Заведите чек-лист восстановления и выполняйте его формально.
+\enquote{Вроде запустилось}~--- не проверка. Нужны конкретные
+проверки: ответ HTTP 200, число строк в таблице, успешный
+вход по SSH.
+\end{tipbox}
+
+\section{Хранение копий}
+
+\begin{itemize}
+  \item Правило трёх копий: рабочая, локальная резервная,
+        удалённая.
+  \item Разные носители: диск сервера и сетевое хранилище
+        не считаются независимыми, если падают вместе.
+  \item Шифрование при передаче и хранении.
+  \item Срок хранения: согласуйте с требованиями, но не
+        храните всё вечно.
+  \item Контроль целостности: хеши или \cmd{qemu-img check}.
+\end{itemize}
+
+\begin{labbox}{Резервное копирование и откат}
+\begin{enumerate}
+  \item Создайте домен с небольшим диском и установите
+        nginx.
+  \item Сохраните XML и сделайте копию остановленного домена.
+  \item Запустите домен, измените файл сайта.
+  \item Сделайте \cmd{blockcopy} в отдельный файл.
+  \item Удалите домен вместе с диском через
+        \cmd{virsh undefine --remove-all-storage}.
+  \item Восстановите домен из первой копии и убедитесь,
+        что nginx отдаёт исходную страницу.
+  \item Восстановите вторую копию под другим именем и
+        сравните содержимое.
+\end{enumerate}
+\end{labbox}
+
+\begin{summarybox}
+\begin{itemize}
+  \item Сохранять нужно диски, XML, NVRAM, секреты
+        и конфигурации.
+  \item Остановка домена даёт полную согласованность,
+        но требует простоя.
+  \item Снимки хранилища и \cmd{blockcopy} работают
+        без остановки, но не заменяют дампы СУБД.
+  \item Копию нужно проверить восстановлением.
+  \item Держите минимум три копии на разных носителях.
+\end{itemize}
+\end{summarybox}
+
+\section*{Вопросы для самопроверки}
+\begin{selfcheck}
+  \item Почему XML-описание домена нужно сохранять отдельно?
+  \item Чем снимок ZFS лучше копирования при остановленном
+        домене и чем хуже?
+  \item Зачем нужен \cmd{fsfreeze} перед снимком работающей
+        системы?
+  \item Почему дамп базы данных надёжнее копии диска?
+  \item Как проверить, что резервная копия рабочая?
+\end{selfcheck}
